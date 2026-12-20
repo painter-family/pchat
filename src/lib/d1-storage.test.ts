@@ -11,6 +11,7 @@ import { POST as send } from "@/app/api/chats/[id]/messages/route";
 import { GET as readMedia } from "@/app/api/media/[id]/route";
 import { ChatLanguages } from "./chat-languages";
 import { POST as translateMessages } from "@/app/api/chats/[id]/translations/route";
+import { createLinkChat, joinLinkChat, renameLinkUser } from "./link-chat";
 import { UserSessions } from "./user-sessions";
 
 vi.mock("@/auth", () => ({ auth: vi.fn() }));
@@ -38,7 +39,7 @@ beforeAll(async () => {
   store = new D1ChatStore(proxy.env.DB);
 }, 30000);
 beforeEach(async () => {
-  await proxy.env.DB.batch(["message_translations", "user_preferences", "chat_views", "user_views", "user_aliases", "google_accounts", "attachments", "messages", "members", "chats", "users"].map((table) => proxy.env.DB.prepare(`DELETE FROM ${table}`)));
+  await proxy.env.DB.batch(["link_profiles", "message_translations", "user_preferences", "chat_views", "user_views", "user_aliases", "google_accounts", "attachments", "messages", "members", "chats", "users"].map((table) => proxy.env.DB.prepare(`DELETE FROM ${table}`)));
   vi.stubEnv("AUTH_URL", base);
   vi.stubEnv("AUTH_SECRET", "test-secret");
   vi.stubEnv("AUTH_GOOGLE_ID", "test-client");
@@ -182,4 +183,17 @@ test("D1 language settings and translation leases synchronize devices while keep
   const request = () => new Request(`${base}/api/chats/${chat.id}/translations`, { method: "POST", headers: { Origin: base, "Content-Type": "application/json" }, body: JSON.stringify({ ids: [message.id] }) });
   expect((await translateMessages(request(), { params: Promise.resolve({ id: chat.id }) })).status).toBe(404);
   expect((await store.messages(chat.id, bob.id))[0].text).toBe("Hola");
+});
+
+test("D1 assigns distinct link IDs during simultaneous joins and enforces unique renames", async () => {
+  const { id } = await createLinkChat(alice, "pandm");
+  await expect(createLinkChat(bob, "PANDM")).rejects.toMatchObject({ status: 409 });
+  await Promise.all([joinLinkChat(id, bob), joinLinkChat(id, eve)]);
+  const profiles = await Promise.all([alice, bob, eve].map(async user => (await store.listChats(user.id))[0].handle));
+  expect(profiles[0]).toBe("pandm");
+  expect(new Set(profiles).size).toBe(3);
+  await renameLinkUser(id, bob, "Robert");
+  await expect(renameLinkUser(id, eve, "robert")).rejects.toMatchObject({ status: 409 });
+  await store.sendMessage(id, bob, "hello", "first");
+  expect((await store.messages(id, alice.id))[0].senderName).toBe("Robert");
 });

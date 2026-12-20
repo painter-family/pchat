@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useId, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { LinkControls, NewLinkChat } from "./link-chat";
 import Link from "next/link";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
@@ -23,11 +24,13 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
   user: ChatUser; initialChats: ChatSummary[]; selectedId?: string; initialPreferredLanguage?: Language;
 }) {
   const router = useRouter();
+  const guest = user.id.startsWith("guest:");
+  const directLink = initialChats.some(chat => chat.id === selectedId && chat.handle);
   const [viewer, setViewer] = useState(user);
   useLiveUpdates(viewer.id);
   const [chats, setChats] = useState(initialChats);
   const [preferredLanguage, setPreferredLanguage] = useState<Language>(initialPreferredLanguage);
-  const [creating, setCreating] = useState(false);
+  const [showNewChat, setShowNewChat] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -55,6 +58,7 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
           }
         }
         if (view.user) setViewer(view.user);
+        if (directLink) { setError(""); return; }
         if (view.selectedChatId && view.selectedChatId !== selectedId) {
           await flushDrafts(); router.replace(`/chat/${view.selectedChatId}`);
         } else if (!view.selectedChatId && selectedId && view.revision > 0) {
@@ -76,7 +80,7 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
     window.addEventListener("pchat:invalidate", update);
     void poll();
     return () => { controller.abort(); clearTimeout(timer); window.removeEventListener("pchat:invalidate", update); };
-  }, [user.id, selectedId, router]);
+  }, [user.id, selectedId, router, directLink]);
 
   async function selectChat(id: string | null) {
     try {
@@ -94,25 +98,16 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
     } catch (error) { setError(error instanceof Error ? error.message : "Unable to save language."); }
   }
 
-  async function createChat() {
-    setCreating(true);
-    try {
-      await flushDrafts();
-      const result = await api<{ id: string }>("/api/chats", { method: "POST" });
-      router.push(`/chat/${result.id}`);
-    } catch (error) { setError(error instanceof Error ? error.message : "Unable to create chat."); }
-    finally { setCreating(false); }
-  }
-
   const selected = chats.find((chat) => chat.id === selectedId) || initialChats.find((chat) => chat.id === selectedId);
   return (
     <main className="flex h-dvh min-h-0 flex-col bg-background sm:flex-row">
-      <aside className="flex w-full shrink-0 flex-col border-b border-foreground/10 bg-foreground/[0.025] sm:w-72 sm:border-r sm:border-b-0" aria-label="Chat navigation">
+      <aside className="flex max-h-[32dvh] w-full shrink-0 flex-col overflow-y-auto sm:max-h-none border-b border-foreground/10 bg-foreground/[0.025] sm:w-72 sm:border-r sm:border-b-0" aria-label="Chat navigation">
         <div className="flex items-center justify-between p-4">
           <Link href="/" onClick={event => { event.preventDefault(); void selectChat(null); }} className="text-2xl font-semibold tracking-tight">pchat</Link>
-          <button className={button} onClick={createChat} disabled={creating}>{creating ? "Creating…" : "New chat"}</button>
+          {!guest && <button className={button} aria-expanded={showNewChat} onClick={() => setShowNewChat(open => !open)}>New chat</button>}
         </div>
-        <nav aria-label="Active chats" className="flex max-h-40 flex-1 flex-col gap-1 overflow-y-auto px-3 pb-3 sm:max-h-none">
+        {!guest && showNewChat && <NewLinkChat onClose={() => setShowNewChat(false)} />}
+        <nav aria-label="Active chats" className="flex max-h-40 shrink-0 sm:flex-1 flex-col gap-1 overflow-y-auto px-3 pb-3 sm:max-h-none">
           {chats.length === 0 && <p className="p-3 text-sm text-foreground/60">Your conversations will appear here.</p>}
           {chats.map((chat) => (
             <div key={chat.id} className={`relative rounded-xl ${selectedId === chat.id ? "bg-teal-700 text-white" : "hover:bg-foreground/5"}`}>
@@ -130,16 +125,16 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
           </select>
         </label>
         <div className="flex items-center justify-between gap-2 border-t border-foreground/10 p-4">
-          <p className="min-w-0 truncate text-sm" title={viewer.email}>{viewer.name}</p>
-          <form action={signOutOfApp}><button className={button} type="submit">Sign out</button></form>
+          <p className="min-w-0 truncate text-sm" title={viewer.email}>{selected?.handle || viewer.name}</p>
+          {!guest && <form action={signOutOfApp}><button className={button} type="submit">Sign out</button></form>}
         </div>
         {error && <p className="px-4 pb-4 text-sm text-red-600" role="alert">{error} <Link href="/" className="underline">Return home</Link></p>}
       </aside>
       {selectedId ? <Conversation key={`${selectedId}:${viewer.id}`} chatId={selectedId} chat={selected} user={viewer} preferredLanguage={preferredLanguage} /> : (
         <section className="flex flex-1 flex-col items-center justify-center px-6 text-center">
           <h1 className="text-3xl font-semibold">Start a conversation</h1>
-          <p className="mt-4 max-w-md text-foreground/60">Create a chat, share its invitation link, and exchange messages, images, and videos with a friend.</p>
-          <button className={`${button} mt-6`} onClick={createChat} disabled={creating}>New chat</button>
+          <p className="mt-4 max-w-md text-foreground/60">Create a chat, share its link, and exchange messages, images, and videos with a friend.</p>
+          <button className={`${button} mt-6`} aria-expanded={showNewChat} onClick={() => setShowNewChat(true)}>New chat</button>
         </section>
       )}
     </main>
@@ -147,6 +142,7 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
 }
 
 function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: string; chat?: ChatSummary; user: ChatUser; preferredLanguage: Language }) {
+  const messageId = useId();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [moreHistory, setMoreHistory] = useState(false);
@@ -400,6 +396,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
     <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Conversation">
       <header className="border-b border-foreground/10 px-5 py-4">
         <h1 className="text-xl font-semibold">{chat?.title || "Conversation"}</h1>
+        {chat?.handle ? <LinkControls id={chatId} handle={chat.handle} /> : <>
         <p className="mt-1 text-xs text-foreground/60">{chat?.joined ? "Private conversation · live updates" : "Invite a friend to join this chat"}</p>
         {!chat?.joined && chat?.owned !== false && <button className={`${button} mt-3`} onClick={invite} disabled={inviting}>{inviting ? "Creating link…" : "Get invitation link"}</button>}
         {invitation && !chat?.joined && <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -407,6 +404,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
           <button className={button} onClick={copyInvite}>{copied ? "Copied" : "Copy link"}</button>
           <p className="w-full text-xs text-foreground/60">Valid for 7 days. The first friend to join becomes the second participant. This link belongs to the chat and is the same on every device. Renewing it extends its validity.</p>
         </div>}
+        </>}
       </header>
       <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5 py-4" aria-label="Chat messages" onScroll={recordPosition}>        {moreHistory && <div className="mb-4 text-center"><button className={button} onClick={loadOlder} disabled={historyLoading}>{historyLoading ? "Loading…" : "Load older messages"}</button></div>}
         {!loaded && !connectionError && <p role="status" className="text-foreground/60">Loading messages…</p>}
@@ -414,7 +412,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
         <ol className="space-y-4">
           {messages.map((message) => <li key={message.id} data-message-id={message.id} className={`flex ${message.senderId === user.id ? "justify-end" : "justify-start"}`}>
             <article className={`max-w-[90%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${message.senderId === user.id ? "bg-teal-700 text-white" : "bg-foreground/5"}`}>
-              <p className="mb-1 text-xs font-medium opacity-75">{message.senderId === user.id ? "You" : message.senderName}</p>
+              <p className="mb-1 text-xs font-medium opacity-75">{message.senderId === user.id ? chat?.handle || "You" : message.senderName}</p>
               {message.text && <MessageText message={message} retry={() => requestTranslation([message.id], true)} />}
               {message.attachment && <div className="mt-2">
                 {message.attachment.mime.startsWith("image/") ? <Image src={`/api/media/${message.attachment.id}`} alt={message.attachment.name} width={640} height={480} unoptimized className="h-auto max-h-80 w-auto max-w-full rounded-lg object-contain" /> :
@@ -429,8 +427,8 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
       {(error || connectionError) && <p className="px-5 py-2 text-sm text-red-600" role="alert">{error || connectionError} {connectionError && <Link href="/" className="underline">Return home</Link>}</p>}
       <form onSubmit={send} className="border-t border-foreground/10 p-4">
         <p className="mb-2 text-xs text-foreground/70">Writing in {languageLabels[inputLanguage]}</p>
-        <label htmlFor="message" className="sr-only">Message</label>
-        <textarea id="message" value={text} maxLength={10000} rows={2} disabled={sending || !loaded} lang={inputLanguage} placeholder={inputLanguage === "es" ? "Escribe un mensaje…" : "Write a message…"} aria-describedby="message-keyboard-hint" className="w-full resize-none rounded-xl border border-foreground/20 bg-background p-3" onChange={(event) => editDraft(event.target.value)} onKeyDown={(event) => {
+        <label htmlFor={messageId} className="sr-only">Message</label>
+        <textarea id={messageId} value={text} maxLength={10000} rows={2} disabled={sending || !loaded} lang={inputLanguage} placeholder={inputLanguage === "es" ? "Escribe un mensaje…" : "Write a message…"} aria-describedby="message-keyboard-hint" className="w-full resize-none rounded-xl border border-foreground/20 bg-background p-3" onChange={(event) => editDraft(event.target.value)} onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault();
             if (canSend && !event.repeat) event.currentTarget.form?.requestSubmit();
@@ -448,6 +446,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
           </label>
           <span className="text-xs text-foreground/60">Up to 25 MB</span>
           <button type="submit" disabled={!canSend} className={`${button} ml-auto bg-teal-700 text-white hover:bg-teal-800`}>{sending ? "Sending…" : "Send"}</button>
+          <button type="button" className={button} onClick={() => window.location.replace("https://google.com/news")}>Quit</button>
         </div>
         {file && <div className="mt-2 flex items-center gap-3 text-sm"><span className="min-w-0 truncate">{file.name}</span><button type="button" className="underline" disabled={sending} onClick={() => { setFile(null); if (input.current) input.current.value = ""; retryKey.current = null; }}>Remove</button></div>}
       </form>

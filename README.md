@@ -8,6 +8,21 @@ and a private R2 bucket for images/videos. An optional offline mode uses SQLite
 and disk storage. Auth.js v5 is currently a prerelease; resolved dependency versions are recorded
 in `package-lock.json`.
 
+## Link chats
+
+Sign in and choose **New chat**. Enter a unique key such as `pandm` or
+leave it blank for a random GUID. Share the resulting `/chat/pandm` URL using
+**Copy link**. Anyone who knows or guesses the URL can join without signing in,
+including access to earlier messages and attachments. Existing private chats
+remain invitation-only.
+
+The creator starts with the key as their user ID. Others get a suffix such as
+`-2`. **Save ID** changes the display ID for that conversation, not its URL.
+Keys and display IDs accept 1–64 ASCII letters, digits, underscores or hyphens;
+uniqueness is case-insensitive. Guest identity is stored in an HTTP-only cookie;
+using a different browser or clearing cookies creates a new identity. **Quit**
+immediately replaces the current page with Google News in the same tab.
+
 ## Local development
 
 Use Node.js 22.13 or later (Node.js 24 LTS recommended) and npm. Offline storage

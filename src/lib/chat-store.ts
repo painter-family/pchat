@@ -143,18 +143,19 @@ export class ChatStore {
 
   listChats(userId: string): ChatSummary[] {
     return this.db.prepare(`SELECT c.id, c.owner_id, c.updated_at,
+      (SELECT handle FROM link_profiles WHERE chat_id=c.id AND user_id=m.user_id) AS handle,
       (SELECT u.name FROM members p JOIN users u ON u.id=p.user_id WHERE p.chat_id=c.id AND p.user_id<>?) AS peer,
       (SELECT COUNT(*) FROM members WHERE chat_id=c.id) AS count,
       (SELECT CASE WHEN text<>'' THEN text ELSE 'Attachment' END FROM messages WHERE chat_id=c.id ORDER BY id DESC LIMIT 1) AS last_message
       FROM chats c JOIN members m ON m.chat_id=c.id WHERE m.user_id=? ORDER BY c.updated_at DESC,c.id`)
-      .all(userId, userId).map((row) => ({ id: String(row.id), title: row.peer ? String(row.peer) : "Waiting for a friend",
+      .all(userId, userId).map((row) => ({ id: String(row.id), ...(row.handle ? { handle: String(row.handle) } : {}), title: row.handle ? String(row.id) : row.peer ? String(row.peer) : "Waiting for a friend",
         joined: Number(row.count) === 2, owned: row.owner_id === userId, updatedAt: Number(row.updated_at), lastMessage: String(row.last_message ?? "No messages yet") }));
   }
 
   messages(chatId: string, userId: string, { after = 0, before = 0 } = {}): ChatMessage[] {
     this.requireMember(chatId, userId);
     const newer = after > 0;
-    const rows = this.db.prepare(`SELECT m.*,u.name AS sender_name,a.id AS attachment_id,a.name AS attachment_name,a.mime,a.size
+    const rows = this.db.prepare(`SELECT m.*,COALESCE((SELECT handle FROM link_profiles WHERE chat_id=m.chat_id AND user_id=m.sender_id),u.name) AS sender_name,a.id AS attachment_id,a.name AS attachment_name,a.mime,a.size
       FROM messages m JOIN users u ON u.id=m.sender_id LEFT JOIN attachments a ON a.message_id=m.id
       WHERE m.chat_id=? ${newer ? "AND m.id>?" : before > 0 ? "AND m.id<?" : ""}
       ORDER BY m.id ${newer ? "ASC" : "DESC"} LIMIT 100`).all(...(after || before ? [chatId, after || before] : [chatId]));

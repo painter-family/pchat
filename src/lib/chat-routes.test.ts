@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { POST as join, PATCH as rename } from "@/app/api/chats/[id]/link/route";
 import { beforeEach, afterEach, expect, test, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -66,4 +67,36 @@ test("HTML disguised as an image and oversized requests are rejected without add
   expect((await send(new Request(base + `/api/chats/${id}/messages`, { method: "POST", headers: { Origin: base }, body: form }), { params: Promise.resolve({ id }) })).status).toBe(400);
   expect((await send(new Request(base + `/api/chats/${id}/messages`, { method: "POST", headers: { Origin: base, "Content-Length": "999999999" }, body: "too large" }), { params: Promise.resolve({ id }) })).status).toBe(413);
   expect(store.messages(id, user.id)).toEqual([]);
+});
+
+test("link chats allow guests without sharing authority, private chats or user IDs", async () => {
+  const create = (key: string, cookie = "") => createChat(new Request(base + "/api/chats", {
+    method: "POST", headers: { Origin: base, cookie }, body: JSON.stringify({ key }),
+  }));
+  const context = (id: string) => ({ params: Promise.resolve({ id }) });
+  const enter = (id: string) => join(new Request(base + "/api/chats/" + id + "/link", {
+    method: "POST", headers: { Origin: base },
+  }), context(id));
+  const privateId = store.createChat(user).id;
+  expect((await create("pandm")).status).toBe(201);
+  expect((await create("PANDM")).status).toBe(409);
+  expect((await create("../invalid")).status).toBe(400);
+  expect((await (await create("")).json()).id).toMatch(/^[a-f0-9-]{36}$/);
+  vi.mocked(auth).mockResolvedValue(null as never);
+  expect((await enter(privateId)).status).toBe(404);
+  const guest = await enter("pandm");
+  const cookie = guest.headers.get("set-cookie")!.split(";")[0];
+  const headers = { Origin: base, cookie };
+  expect((await create("another", cookie)).status).toBe(401);
+  const chats = await listChats(new Request(base + "/api/chats", { headers }));
+  expect((await chats.json()).chats.map((c: { handle: string }) => c.handle)).toEqual(["pandm-2"]);
+  const change = (handle: string) => rename(new Request(base + "/api/chats/pandm/link", {
+    method: "PATCH", headers, body: JSON.stringify({ handle }),
+  }), context("pandm"));
+  expect((await change("PANDM")).status).toBe(409);
+  expect((await change("Molly")).status).toBe(200);
+  const body = new FormData();
+  body.set("text", "Hello"); body.set("clientKey", "first");
+  expect((await send(new Request(base + "/api/chats/pandm/messages", { method: "POST", headers, body }), context("pandm"))).status).toBe(201);
+  expect(store.messages("pandm", user.id)[0]).toMatchObject({ senderName: "Molly", chatId: "pandm" });
 });

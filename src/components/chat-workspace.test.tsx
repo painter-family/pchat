@@ -36,14 +36,26 @@ test("sidebar selects saved chats and the composer sends text with an attachment
   await waitFor(() => expect((screen.getByLabelText("Message") as HTMLTextAreaElement).value).toBe(""));
 });
 
-test("creating a chat navigates to its conversation", async () => {
+test.each([[0, "pandm"], [1, ""]] as const)("New chat button %i submits key %s and navigates", async (index, key) => {
   vi.stubGlobal("fetch", vi.fn(async (_url: string, options?: RequestInit) => {
     if (_url === "/api/live-ticket") return Response.json({ kind: "none" });
     if (_url === "/api/view") return Response.json({ selectedChatId: null, revision: 0 });
     return Response.json(options?.method === "POST" ? { id: "new-chat" } : { chats: [] });
   }));
   render(<ChatWorkspace user={{ id: "alice", name: "Alice", email: "alice@example.com" }} initialChats={[]} />);
-  fireEvent.click(screen.getAllByRole("button", { name: "New chat" })[0]);
+  fireEvent.click(screen.getAllByRole("button", { name: "New chat" })[index]);
+  expect(screen.queryByText("New link chat")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Chat key"), { target: { value: "discard" } });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByLabelText("Chat key")).toBeNull();
+  expect(fetch).not.toHaveBeenCalledWith("/api/chats", expect.objectContaining({ method: "POST" }));
+  fireEvent.click(screen.getAllByRole("button", { name: "New chat" })[index]);
+  expect((screen.getByLabelText("Chat key") as HTMLInputElement).value).toBe("");
+  fireEvent.change(screen.getByLabelText("Chat key"), { target: { value: key } });
+  fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/chats", expect.objectContaining({
+    method: "POST", body: JSON.stringify({ key }),
+  })));
   await waitFor(() => expect(push).toHaveBeenCalledWith("/chat/new-chat"));
 });
 
@@ -101,8 +113,8 @@ test("two rendered connections restore a saved draft and update each other after
   const user = { id: "alice", name: "Alice", email: "alice@example.com" };
   const laptop = render(<ChatWorkspace user={user} initialChats={chats} selectedId="chat-1" />);
   const ipad = render(<ChatWorkspace user={user} initialChats={chats} selectedId="chat-1" />);
-  const laptopInput = within(laptop.container).getByRole("textbox") as HTMLTextAreaElement;
-  const ipadInput = within(ipad.container).getByRole("textbox") as HTMLTextAreaElement;
+  const laptopInput = within(laptop.container).getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  const ipadInput = within(ipad.container).getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
   await waitFor(() => { expect(laptopInput.value).toBe(view.draft); expect(ipadInput.value).toBe(view.draft); });
   fireEvent.change(laptopInput, { target: { value: "Typed on the laptop" } });
   await waitFor(() => expect(ipadInput.value).toBe("Typed on the laptop"));

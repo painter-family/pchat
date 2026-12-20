@@ -1,3 +1,5 @@
+import { userSessions } from "./user-sessions";
+import { guestUser } from "./link-chat";
 import { auth } from "@/auth";
 import { isGoogleAuthConfigured } from "./auth-config";
 import { ChatError, isChatError } from "./chat-store";
@@ -17,8 +19,8 @@ export function requireSameOrigin(request: Request) {
 
 export async function chatApi(request: Request, mutate: boolean, run: (user: ChatUser) => Promise<Response> | Response) {
   try {
-    const user = await currentChatUser();
-    if (!user) throw new ChatError("Sign in to continue.", 401);
+    const user = await currentChatUser() ?? guestUser(request.headers.get("cookie"));
+    if (!user || (user.id.startsWith("guest:") && !await (await userSessions()).first("SELECT 1 FROM users WHERE id=?", [user.id]))) throw new ChatError("Sign in to continue.", 401);
     if (mutate) requireSameOrigin(request);
     const response = await run(user);
     response.headers.set("Cache-Control", "private, no-store");

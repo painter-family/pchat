@@ -1,3 +1,6 @@
+import { cookies } from "next/headers";
+import { guestUser, linkProfile } from "@/lib/link-chat";
+import { JoinLink } from "@/components/link-chat";
 import { chatLanguages } from "@/lib/chat-languages";
 import { Suspense } from "react";
 import { connection } from "next/server";
@@ -11,8 +14,11 @@ import { ChatWorkspace } from "@/components/chat-workspace";
 async function Conversation({ params }: { params: Promise<{ id: string }> }) {
   await connection();
   const { id } = await params;
-  const user = await currentChatUser();
-  if (!user) return <Welcome configured={isGoogleAuthConfigured()} returnTo={`/chat/${id}`} />;
+  const account = await currentChatUser();
+  const user = account ?? guestUser((await cookies()).toString());
+  const link = await linkProfile(id, user?.id ?? "");
+  if (link && !link.handle) return <JoinLink key={id} id={id} />;
+  if (!user || (!account && !link)) return <Welcome configured={isGoogleAuthConfigured()} returnTo={`/chat/${id}`} />;
   const store = await chatStore();
   try { await store.requireMember(id, user.id); }
   catch (error) { if (isChatError(error)) notFound(); throw error; }
