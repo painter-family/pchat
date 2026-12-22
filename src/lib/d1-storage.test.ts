@@ -197,3 +197,12 @@ test("D1 assigns distinct link IDs during simultaneous joins and enforces unique
   await store.sendMessage(id, bob, "hello", "first");
   expect((await store.messages(id, alice.id))[0].senderName).toBe("Robert");
 });
+
+test("the first accepted message keeps its original IP on retry", async () => {
+  const { id } = await store.createChat(alice);
+  await store.sendMessage(id, alice, "hello", "same", undefined, "en", "2001:db8::1");
+  await store.sendMessage(id, alice, "hello", "same", undefined, "en", "192.0.2.1");
+  const messages = await store.messages(id, alice.id);
+  expect(messages).toHaveLength(1);
+  expect(messages[0].senderIp).toBe("2001:db8::1");
+});

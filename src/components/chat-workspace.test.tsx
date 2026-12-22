@@ -16,11 +16,13 @@ test("sidebar selects saved chats and the composer sends text with an attachment
     if (url.endsWith("/view")) return Response.json({ draft: "", draftRevision: 1, anchorId: null, anchorOffset: 0, revision: 1 });
     if (options?.method === "POST") return Response.json({ id: 2 }, { status: 201 });
     if (url === "/api/chats") return Response.json({ chats });
-    return Response.json({ messages: [{ id: 1, chatId: "chat-1", senderId: "bob", senderName: "Bob", text: "Hi Alice", createdAt: 1, attachment: null }] });
+    return Response.json({ messages: [{ id: 1, chatId: "chat-1", senderId: "bob", senderName: "Bob", senderIp: "2001:db8::1", text: "Hi Alice", createdAt: 1, attachment: null }] });
   });
   vi.stubGlobal("fetch", fetchMock);
   render(<ChatWorkspace user={{ id: "alice", name: "Alice", email: "alice@example.com" }} initialChats={chats} selectedId="chat-1" />);
   await screen.findByText("Hi Alice", { selector: "p" });
+  expect(screen.getByText("Bob", { selector: "article p" })).toBeTruthy();
+  expect(screen.getByText("(2001:db8::1)").previousElementSibling?.tagName).toBe("TIME");
   const chatLink = screen.getByRole("link", { name: "Bob Hi Alice" });
   expect(chatLink.getAttribute("href")).toBe("/chat/chat-1");
   expect(chatLink.getAttribute("aria-current")).toBe("page");
@@ -239,4 +241,22 @@ test("Send bypasses a stalled draft save and waits for confirmation before clear
   await act(async () => save(Response.json({ ...view, revision: 1, draft: "Do not lose this" })));
   expect(input.value).toBe("");
   expect(screen.getByText("Sent")).toBeTruthy();
+});
+
+test("IP labels follow timestamps with IPv4 first and no empty placeholders", async () => {
+  const chats = [{ id: "ips", title: "IP test", joined: true, updatedAt: 1, lastMessage: "" }];
+  const messages = ["240.1.2.3 - 2001:db8::1", "192.0.2.1", undefined].map((senderIp, id) => ({
+    id: id + 1, chatId: "ips", senderId: "bob", senderName: "Bob", senderIp, text: "Test", createdAt: 1, attachment: null,
+  }));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url === "/api/live-ticket") return Response.json({ kind: "none" });
+    if (url === "/api/view") return Response.json({ selectedChatId: "ips", revision: 1 });
+    if (url === "/api/chats") return Response.json({ chats });
+    if (url.endsWith("/view")) return Response.json({ draft: "", draftRevision: 1, revision: 1 });
+    return Response.json({ messages });
+  }));
+  render(<ChatWorkspace user={{ id: "alice", name: "Alice", email: "" }} initialChats={chats} selectedId="ips" />);
+  const articles = await screen.findAllByRole("article");
+  expect(articles.map(article => article.querySelector("time")?.nextElementSibling?.textContent))
+    .toEqual(["(240.1.2.3 - 2001:db8::1)", "(192.0.2.1)", undefined]);
 });

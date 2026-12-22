@@ -8,6 +8,15 @@ and a private R2 bucket for images/videos. An optional offline mode uses SQLite
 and disk storage. Auth.js v5 is currently a prerelease; resolved dependency versions are recorded
 in `package-lock.json`.
 
+## Message IP addresses
+
+New production messages store the public IP observed by Cloudflare when the
+message was accepted. All conversation members can see it, including anyone
+joining via a shared link. The address appears to the right of the timestamp. A request normally has
+one public address. If Cloudflare supplies an IPv4 alias in overwrite mode,
+the alias precedes the actual IPv6 address. Older messages without a recorded
+IP are unchanged.
+
 ## Sending and diagnostics
 
 Send does not wait for draft synchronization. Unconfirmed messages and attachments

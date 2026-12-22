@@ -56,6 +56,9 @@ export class ChatStore {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT NOT NULL DEFAULT 'en' CHECK(${column} IN ('en','es'))`);
       }
     }
+    if (!this.db.prepare("PRAGMA table_info(messages)").all().some(row => row.name === "sender_ip")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN sender_ip TEXT");
+    }
     this.db.exec(LANGUAGE_SCHEMA);
   }
 
@@ -162,11 +165,12 @@ export class ChatStore {
     if (!newer) rows.reverse();
     return rows.map((row) => ({ id: Number(row.id), chatId: String(row.chat_id), senderId: String(row.sender_id),
       ...(row.sender_id === userId ? { clientKey: String(row.client_key) } : {}),
+      ...(typeof row.sender_ip === "string" ? { senderIp: row.sender_ip } : {}),
       senderName: String(row.sender_name), text: String(row.text), sourceLanguage: row.source_language === "es" ? "es" : "en", createdAt: Number(row.created_at),
       attachment: row.attachment_id ? { id: String(row.attachment_id), name: String(row.attachment_name), mime: String(row.mime), size: Number(row.size) } : null }));
   }
 
-  sendMessage(chatId: string, user: ChatUser, text: string, clientKey: string, attachment?: StoredAttachment, sourceLanguage: "en" | "es" = "en") {
+  sendMessage(chatId: string, user: ChatUser, text: string, clientKey: string, attachment?: StoredAttachment, sourceLanguage: "en" | "es" = "en", senderIp: string | null = null) {
     if (text.length > 10000) throw new ChatError("Messages can contain at most 10,000 characters.");
     if (!text.trim() && !attachment) throw new ChatError("Enter a message or choose an image or video.");
     if (!/^[\w-]{1,80}$/.test(clientKey)) throw new ChatError("Invalid message identifier.");
@@ -176,8 +180,8 @@ export class ChatStore {
       if (existing) return { id: Number(existing.id), inserted: false };
       this.upsertUser(user);
       const now = Date.now();
-      const result = this.db.prepare("INSERT INTO messages(chat_id,sender_id,client_key,text,created_at,source_language) VALUES(?,?,?,?,?,?)")
-        .run(chatId, user.id, clientKey, text.trim(), now, sourceLanguage);
+      const result = this.db.prepare("INSERT INTO messages(chat_id,sender_id,client_key,text,created_at,source_language,sender_ip) VALUES(?,?,?,?,?,?,?)")
+        .run(chatId, user.id, clientKey, text.trim(), now, sourceLanguage, senderIp);
       const id = Number(result.lastInsertRowid);
       if (attachment) this.db.prepare("INSERT INTO attachments VALUES(?,?,?,?,?,?)")
         .run(attachment.id, id, attachment.name, attachment.mime, attachment.size, attachment.storageName);

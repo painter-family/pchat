@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { chatLanguages } from "@/lib/chat-languages";
 import { chatApi } from "@/lib/chat-api";
 import { ChatError, isChatError, chatStore, type StoredAttachment } from "@/lib/chat-store";
@@ -36,7 +37,16 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     let attachment: StoredAttachment | undefined;
     try {
       if (file instanceof File) attachment = await saveUpload(file);
-      const result = await store.sendMessage(id, user, text, clientKey, attachment, sourceLanguage);
+      // Trust the edge header only on the Worker, never a form field or X-Forwarded-For.
+      const address = process.env.PCHAT_RUNTIME === "worker" ? request.headers.get("CF-Connecting-IP") : null;
+      // Only Cloudflare's overwrite mode puts a reserved Class E address in
+      // CF-Connecting-IP. Never trust a secondary header on normal requests.
+      let senderIp = address && isIP(address) ? address : null;
+      if (senderIp && isIP(senderIp) === 4 && Number(senderIp.split(".")[0]) >= 240) {
+        const ipv6 = request.headers.get("CF-Connecting-IPv6");
+        if (ipv6 && isIP(ipv6) === 6) senderIp = `${senderIp} - ${ipv6}`;
+      }
+      const result = await store.sendMessage(id, user, text, clientKey, attachment, sourceLanguage, senderIp);
       if (!result.inserted && attachment) await discardUpload(attachment);
       const sessions = await userSessions();
       let savedView;

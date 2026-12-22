@@ -519,14 +519,22 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
         <ol className="space-y-4">
           {messages.map((message) => <li key={message.id} data-message-id={message.id} className={`flex ${message.senderId === user.id ? "justify-end" : "justify-start"}`}>
             <article className={`max-w-[90%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${message.senderId === user.id ? "bg-teal-700 text-white" : "bg-foreground/5"}`}>
-              <p className="mb-1 text-xs font-medium opacity-75">{message.senderId === user.id ? chat?.handle || "You" : message.senderName}</p>
+              <p className="mb-1 text-xs font-medium break-all opacity-75">
+                {message.senderId === user.id ? chat?.handle || "You" : message.senderName}
+              </p>
               {message.text && <MessageText message={message} retry={() => requestTranslation([message.id], true)} />}
               {message.attachment && <div className="mt-2">
                 {message.attachment.mime.startsWith("image/") ? <Image src={`/api/media/${message.attachment.id}`} alt={message.attachment.name} width={640} height={480} unoptimized className="h-auto max-h-80 w-auto max-w-full rounded-lg object-contain" /> :
                   <video src={`/api/media/${message.attachment.id}`} controls preload="metadata" className="max-h-80 max-w-full rounded-lg" aria-label={message.attachment.name} />}
                 <a className="mt-2 block break-all text-xs underline" href={`/api/media/${message.attachment.id}`} target="_blank" rel="noopener noreferrer">{message.attachment.name}</a>
               </div>}
-              <time dateTime={new Date(message.createdAt).toISOString()} className="mt-2 block text-[11px] opacity-65">{new Date(message.createdAt).toLocaleString()}</time>
+              <footer className="mt-2 flex flex-wrap items-baseline gap-x-2 text-[11px] opacity-65">
+                <time dateTime={new Date(message.createdAt).toISOString()}>{new Date(message.createdAt).toLocaleString()}</time>
+                {message.senderIp && <span className="min-w-0 break-all" dir="ltr"
+                  title={message.senderIp.includes(" - ") ? "Cloudflare pseudo IPv4 - IPv6" : "Public IP address"}>
+                  ({message.senderIp})
+                </span>}
+              </footer>
             </article>
           </li>)}
         </ol>
@@ -534,6 +542,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
       {(error || connectionError) && <p className="px-5 py-2 text-sm text-red-600" role="alert">{error || connectionError} {connectionError && <Link href="/" className="underline">Return home</Link>}</p>}
       <form onSubmit={send} className="border-t border-foreground/10 p-4">
         <p className="mb-2 text-xs text-foreground/70">Writing in {languageLabels[inputLanguage]}</p>
+        <p className="mb-2 text-xs text-foreground/70">Everyone in this chat can see your IP address on messages you send.</p>
         {alternate !== null && <p className="mb-2 text-sm">Draft changed elsewhere. Your text was kept.{" "}
           <button type="button" disabled={sending} className="underline" onClick={() => {
             outbox.delete(outboxId); editBase.current = null; localEdit.current = false; dirty.current = false;
