@@ -89,7 +89,7 @@ test("Enter submits through the composer while Shift+Enter and IME confirmation 
 test("two rendered connections restore a saved draft and update each other after edits and sends", async () => {
   const chats = [{ id: "chat-1", title: "Bob", joined: true, owned: true, updatedAt: 1, lastMessage: "History" }];
   let view = { draft: "Saved on my laptop", draftRevision: 1, revision: 1, anchorId: null, anchorOffset: 0 };
-  const messages = [{ id: 1, chatId: "chat-1", senderId: "alice", senderName: "Alice", text: "History", createdAt: 1, attachment: null }];
+  const messages = [{ id: 1, chatId: "chat-1", senderId: "alice", senderName: "Alice", clientKey: "old", text: "History", createdAt: 1, attachment: null }];
   vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
     if (url === "/api/live-ticket") return Response.json({ kind: "none" });
     if (url === "/api/view") return Response.json({ selectedChatId: "chat-1", revision: 1 });
@@ -104,7 +104,7 @@ test("two rendered connections restore a saved draft and update each other after
     }
     if (options?.method === "POST") {
       const text = (options.body as FormData).get("text") as string;
-      messages.push({ ...messages[0], id: 2, text });
+      messages.push({ ...messages[0], id: 2, text, clientKey: String((options.body as FormData).get("clientKey")) });
       view = { ...view, draft: "", revision: view.revision + 1, draftRevision: view.draftRevision + 1 };
       return Response.json({ id: 2 }, { status: 201 });
     }
@@ -123,7 +123,7 @@ test("two rendered connections restore a saved draft and update each other after
   expect(await within(laptop.container).findByText("Typed on the laptop", { selector: "p" })).toBeTruthy();
 });
 
-test("an edit from another device after an uncertain send gets a new message key", async () => {
+test("an uncertain send survives a remote draft change until the user chooses it", async () => {
   const chats = [{ id: "chat-1", title: "Bob", joined: true, updatedAt: 1, lastMessage: "" }];
   let view = { draft: "First draft", draftRevision: 1, revision: 1, anchorId: null, anchorOffset: 0 };
   const keys: string[] = [];
@@ -134,7 +134,7 @@ test("an edit from another device after an uncertain send gets a new message key
     if (url.endsWith("/view")) return Response.json(view);
     if (options?.method === "POST") {
       keys.push((options.body as FormData).get("clientKey") as string);
-      if (keys.length === 1) return Response.json({ error: "Try again" }, { status: 500 });
+      if (keys.length <= 2) return Response.json({ error: "Try again" }, { status: 500 });
       view = { ...view, draft: "", draftRevision: 3, revision: 3 };
       return Response.json({ id: 2 }, { status: 201 });
     }
@@ -143,13 +143,17 @@ test("an edit from another device after an uncertain send gets a new message key
   render(<ChatWorkspace user={{ id: "alice", name: "Alice", email: "alice@example.com" }} initialChats={chats} selectedId="chat-1" />);
   await waitFor(() => expect(screen.getByRole("button", { name: "Send" }).hasAttribute("disabled")).toBe(false));
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
-  await screen.findByText("Try again");
+  await screen.findByText("Try again", {}, { timeout: 2500 });
+  expect(keys[0]).toBe(keys[1]);
   view = { ...view, draft: "Changed on my iPad", draftRevision: 2, revision: 2 };
   act(() => window.dispatchEvent(new Event("pchat:invalidate")));
-  await waitFor(() => expect((screen.getByLabelText("Message") as HTMLTextAreaElement).value).toBe(view.draft));
+  const synced = await screen.findByRole("button", { name: "Use synced draft" });
+  expect((screen.getByLabelText("Message") as HTMLTextAreaElement).value).toBe("First draft");
+  fireEvent.click(synced);
+  expect((screen.getByLabelText("Message") as HTMLTextAreaElement).value).toBe(view.draft);
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
-  await waitFor(() => expect(keys).toHaveLength(2));
-  expect(keys[0]).not.toBe(keys[1]);
+  await waitFor(() => expect(keys).toHaveLength(3));
+  expect(keys[0]).not.toBe(keys[2]);
 });
 
 test("a conversation switch from another device saves the pending local draft before navigation", async () => {
@@ -206,4 +210,33 @@ test("conversation menus save Spanish without navigation and translated messages
   await screen.findByText("Writing in Español");
   expect(push).not.toHaveBeenCalled();
   expect((screen.getByLabelText("Message") as HTMLTextAreaElement).lang).toBe("es");
+});
+
+test("Send bypasses a stalled draft save and waits for confirmation before clearing", async () => {
+  const chats = [{ id: "slow", title: "Slow", joined: true, updatedAt: 1, lastMessage: "" }];
+  const view = { draft: "", draftRevision: 0, revision: 0, anchorId: null, anchorOffset: 0 };
+  let release!: (response: Response) => void;
+  let save!: (response: Response) => void;
+  const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "/api/live-ticket") return Response.json({ kind: "none" });
+    if (url === "/api/view") return Response.json({ selectedChatId: "slow", revision: 1 });
+    if (url === "/api/chats") return Response.json({ chats });
+    if (options?.method === "PATCH") return new Promise<Response>(resolve => { save = resolve; });
+    if (url.endsWith("/view")) return Response.json(view);
+    if (options?.method === "POST") return new Promise<Response>(resolve => { release = resolve; });
+    return Response.json({ messages: [] });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<ChatWorkspace user={{ id: "alice", name: "Alice", email: "" }} initialChats={chats} selectedId="slow" />);
+  await screen.findByText("Draft saved");
+  const input = screen.getByLabelText("Message") as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: "Do not lose this" } });
+  await waitFor(() => expect(save).toBeDefined());
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(release).toBeDefined());
+  expect(input.value).toBe("Do not lose this");
+  await act(async () => release(Response.json({ id: 7, savedView: { ...view, revision: 2, draftRevision: 2 } })));
+  await act(async () => save(Response.json({ ...view, revision: 1, draft: "Do not lose this" })));
+  expect(input.value).toBe("");
+  expect(screen.getByText("Sent")).toBeTruthy();
 });

@@ -42,7 +42,10 @@ test("participants exchange messages while outsiders cannot read, write, or retr
   store.sendMessage(chat.id, bob, "Hi Alice", "b1", attachment);
   const messages = store.messages(chat.id, alice.id);
   expect(messages.map((m) => m.text)).toEqual(["Hello Bob", "Hi Alice"]);
-  expect(store.messages(chat.id, bob.id)).toEqual(messages);
+  const peer = store.messages(chat.id, bob.id);
+  expect(messages.map(m => m.clientKey)).toEqual(["a1", undefined]);
+  expect(peer.map(m => m.clientKey)).toEqual([undefined, "b1"]);
+  expect(peer.map(m => ({ ...m, clientKey: null }))).toEqual(messages.map(m => ({ ...m, clientKey: null })));
   expect(messages[1].attachment?.id).toBe("media1");
   expect(store.attachment("media1", alice.id)).toEqual(attachment);
   expect(() => store.messages(chat.id, eve.id)).toThrow("Chat not found");

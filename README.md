@@ -1,4 +1,4 @@
-# pchat
+# WorldTalk
 
 Personal chat service built with Next.js, TypeScript, and Tailwind CSS.
 The app supports Google sign-in, private two-person conversations, shareable
@@ -7,6 +7,19 @@ an encrypted JWT session cookie. The local app uses Cloudflare D1 for chat histo
 and a private R2 bucket for images/videos. An optional offline mode uses SQLite
 and disk storage. Auth.js v5 is currently a prerelease; resolved dependency versions are recorded
 in `package-lock.json`.
+
+## Sending and diagnostics
+
+Send does not wait for draft synchronization. Unconfirmed messages and attachments
+stay in a per-tab memory outbox across chat switches, not across reloads or tab
+closure. Retrying uses the original message key. A conflicting synced draft is
+offered separately rather than replacing local edits.
+
+D1 table `client_diagnostics` records client and server timestamps (Unix ms),
+stage, HTTP status (0 if unavailable), and chat ID for conversation events.
+It does not store message text, files, IP addresses or user IDs. Reports are
+best effort; records older than 30 days are removed on the next insert.
+The underlying Worker, database names and share links are unchanged.
 
 ## Link chats
 

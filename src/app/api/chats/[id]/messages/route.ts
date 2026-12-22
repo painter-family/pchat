@@ -39,12 +39,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       const result = await store.sendMessage(id, user, text, clientKey, attachment, sourceLanguage);
       if (!result.inserted && attachment) await discardUpload(attachment);
       const sessions = await userSessions();
+      let savedView;
       const revision = form.get("draftRevision");
       if (typeof revision === "string" && /^\d+$/.test(revision) && Number.isSafeInteger(Number(revision))) {
-        await sessions.clearSentDraft(id, user.id, Number(revision), text);
+        if (form.get("directSend") === "1") {
+          const pending = form.get("pendingDraft");
+          savedView = await sessions.acknowledgeSend(id, user.id, Number(revision),
+            typeof pending === "string" ? pending : null);
+        } else await sessions.clearSentDraft(id, user.id, Number(revision), text);
       }
       await notifyUsers(await sessions.memberIds(id));
-      return Response.json({ id: result.id }, { status: result.inserted ? 201 : 200 });
+      return Response.json({ id: result.id, savedView }, { status: result.inserted ? 201 : 200 });
     } catch (error) {
       // A network failure can happen after D1 committed. Keep the object on an
       // uncertain outcome rather than breaking a message that already saved.

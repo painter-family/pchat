@@ -20,6 +20,7 @@ export type ChatMessage = {
   chatId: string;
   senderId: string;
   senderName: string;
+  clientKey?: string;
   text: string;
   sourceLanguage?: Language;
   translation?: Translation;

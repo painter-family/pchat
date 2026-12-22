@@ -117,6 +117,17 @@ export class UserSessions {
     if (!row) throw new ChatError("The view changed on another device. The latest saved view has been restored.", 409);
     return this.chatView(chatId, userId);
   }
+  // Fence late autosaves with a revision bump, even on the first message.
+  // A newer draft is only cleared if it is the exact outstanding edit.
+  async acknowledgeSend(chatId: string, userId: string, revision: number, pending: string | null) {
+    await this.batch([
+      { sql: "INSERT OR IGNORE INTO chat_views(user_id,chat_id) VALUES(?,?)", values: [userId, chatId] },
+      { sql: `UPDATE chat_views SET draft='', draft_revision=draft_revision+1, revision=revision+1
+        WHERE user_id=? AND chat_id=? AND (draft_revision=? OR (draft_revision=? AND draft=?))`,
+        values: [userId, chatId, revision, revision + 1, pending] },
+    ]);
+    return this.chatView(chatId, userId);
+  }
   async clearSentDraft(chatId: string, userId: string, revision: number, text: string) {
     await this.batch([{ sql: `UPDATE chat_views SET draft='',draft_revision=draft_revision+1,revision=revision+1 WHERE user_id=? AND chat_id=? AND draft_revision=? AND draft=?`, values: [userId, chatId, revision, text] }]);
   }

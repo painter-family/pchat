@@ -11,6 +11,6 @@ test("the signed-out home page offers Google login", () => {
   render(<Welcome configured />);
 
   expect(screen.getByRole("main")).toBeDefined();
-  expect(screen.getByRole("heading", { level: 1, name: "pchat" })).toBeDefined();
+  expect(screen.getByRole("heading", { level: 1, name: "WorldTalk" })).toBeDefined();
   expect((screen.getByRole("button", { name: "Sign in with Google" }) as HTMLButtonElement).disabled).toBe(false);
 });

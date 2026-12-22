@@ -100,3 +100,23 @@ test("link chats allow guests without sharing authority, private chats or user I
   expect((await send(new Request(base + "/api/chats/pandm/messages", { method: "POST", headers, body }), context("pandm"))).status).toBe(201);
   expect(store.messages("pandm", user.id)[0]).toMatchObject({ senderName: "Molly", chatId: "pandm" });
 });
+
+test("diagnostics require membership credentials and log only approved metadata", async () => {
+  const { POST } = await import("@/app/api/diagnostics/route");
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const report = (stage: string) => {
+    const body = JSON.stringify({ stage, status: 408, at: 123, text: "private draft" });
+    return POST(new Request(base + "/api/diagnostics", { method: "POST", body,
+      headers: { Origin: base, "Content-Length": String(body.length) } }));
+  };
+  try {
+    expect((await report("send")).status).toBe(204);
+    expect(store.db.prepare("SELECT client_at,stage,status,chat_id FROM client_diagnostics").all())
+      .toEqual([{ client_at: 123, stage: "send", status: 408, chat_id: null }]);
+    expect(log).toHaveBeenCalledWith("pchat client", { stage: "send", status: 408, at: 123 });
+    expect((await report("unknown")).status).toBe(400);
+    vi.mocked(auth).mockResolvedValue(null as never);
+    expect((await report("draft")).status).toBe(401);
+    expect(log).toHaveBeenCalledTimes(1);
+  } finally { log.mockRestore(); }
+});

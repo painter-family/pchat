@@ -27,7 +27,7 @@ export function AccountCard({
 
   return (
     <div className="mt-8 border-t border-foreground/10 pt-6">
-      <p className="text-foreground/70">Sign in to pchat with your Google account.</p>
+      <p className="text-foreground/70">Sign in to WorldTalk with your Google account.</p>
       <form action={returnTo === "/" ? signInWithGoogle : signInWithGoogleAt.bind(null, returnTo)}>
         <button className={buttonClass} type="submit" disabled={!configured}>
           Sign in with Google

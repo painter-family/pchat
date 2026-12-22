@@ -69,3 +69,14 @@ test("WebSocket tickets are authenticated, scoped to one user, and expire", asyn
   expect(await verifyLiveTicket(ticket, "ticket-secret")).toBeNull();
   vi.restoreAllMocks();
 });
+
+test("direct sends fence late draft saves and preserve a newer draft from another device", async () => {
+  const chat = store.createChat(alice);
+  const ack = await sessions.acknowledgeSend(chat.id, alice.id, 0, null);
+  await expect(sessions.updateChatView(chat.id, alice.id, 0, { draft: "late" })).rejects.toMatchObject({ status: 409 });
+  const saved = await sessions.updateChatView(chat.id, alice.id, ack.revision, { draft: "partial" });
+  const next = await sessions.acknowledgeSend(chat.id, alice.id, ack.draftRevision, "partial");
+  expect(next.draft).toBe("");
+  const remote = await sessions.updateChatView(chat.id, alice.id, next.revision, { draft: "newer" });
+  expect(await sessions.acknowledgeSend(chat.id, alice.id, saved.draftRevision, null)).toEqual(remote);
+});

@@ -23,7 +23,7 @@ async function Invitation({ params }: { params: Promise<{ token: string }> }) {
       <h1 className="text-3xl font-semibold">{invite ? `Chat with ${invite.name}` : "Invitation unavailable"}</h1>
       <p className="mt-4 text-foreground/70">{errorMessage || "Join this private conversation to exchange messages, photos, and videos."}</p>
       {invite && <form action={joinInvitation.bind(null, token)}><button className="mt-6 rounded-xl bg-teal-700 px-5 py-3 font-medium text-white" type="submit">Join chat</button></form>}
-      <Link className="mt-6 underline underline-offset-4" href="/">Back to pchat</Link>
+      <Link className="mt-6 underline underline-offset-4" href="/">Back to WorldTalk</Link>
     </main>
   );
 }

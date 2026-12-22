@@ -8,7 +8,7 @@ import { useRouter } from "next/navigation";
 import { signOutOfApp } from "@/app/auth/actions";
 import type { ChatMessage, ChatSummary, ChatUser, ChatView, UserView, Language } from "@/lib/chat-types";
 
-import { api, ChatRequestError, refreshConnections, flushDrafts } from "@/lib/chat-client";
+import { api, diagnose, transient, ChatRequestError, refreshConnections, flushDrafts } from "@/lib/chat-client";
 import { useLiveUpdates } from "./use-live-updates";
 
 const languageLabels = { en: "English", es: "Español" };
@@ -27,7 +27,7 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
   const guest = user.id.startsWith("guest:");
   const directLink = initialChats.some(chat => chat.id === selectedId && chat.handle);
   const [viewer, setViewer] = useState(user);
-  useLiveUpdates(viewer.id);
+  const connection = useLiveUpdates(viewer.id);
   const [chats, setChats] = useState(initialChats);
   const [preferredLanguage, setPreferredLanguage] = useState<Language>(initialPreferredLanguage);
   const [showNewChat, setShowNewChat] = useState(false);
@@ -103,9 +103,13 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
     <main className="flex h-dvh min-h-0 flex-col bg-background sm:flex-row">
       <aside className="flex max-h-[32dvh] w-full shrink-0 flex-col overflow-y-auto sm:max-h-none border-b border-foreground/10 bg-foreground/[0.025] sm:w-72 sm:border-r sm:border-b-0" aria-label="Chat navigation">
         <div className="flex items-center justify-between p-4">
-          <Link href="/" onClick={event => { event.preventDefault(); void selectChat(null); }} className="text-2xl font-semibold tracking-tight">pchat</Link>
+          <Link href="/" onClick={event => { event.preventDefault(); void selectChat(null); }} className="text-2xl font-semibold tracking-tight">WorldTalk</Link>
           {!guest && <button className={button} aria-expanded={showNewChat} onClick={() => setShowNewChat(open => !open)}>New chat</button>}
         </div>
+        <p aria-live="polite" className="px-4 pb-2 text-xs">
+          <span aria-hidden="true" className={connection === "Connected" ? "text-teal-600" : "text-amber-600"}>● </span>
+          {connection}
+        </p>
         {!guest && showNewChat && <NewLinkChat onClose={() => setShowNewChat(false)} />}
         <nav aria-label="Active chats" className="flex max-h-40 shrink-0 sm:flex-1 flex-col gap-1 overflow-y-auto px-3 pb-3 sm:max-h-none">
           {chats.length === 0 && <p className="p-3 text-sm text-foreground/60">Your conversations will appear here.</p>}
@@ -141,6 +145,10 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
   );
 }
 
+// Keep the original payload and key across chat switches, never in persistent browser storage.
+type Outgoing = { text: string; file: File | null; key: string; revision: number; pending?: string; language: Language };
+const outbox = new Map<string, Outgoing>();
+
 function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: string; chat?: ChatSummary; user: ChatUser; preferredLanguage: Language }) {
   const messageId = useId();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -163,7 +171,16 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
   const scroll = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const nearBottom = useRef(true);
-  const retryKey = useRef<string | null>(null);
+  const [delivery, setDelivery] = useState("");
+  const inFlight = useRef(false);
+  const outboxId = JSON.stringify([user.id, chatId]);
+  const observedKey = useRef<string | undefined>(undefined);
+  const outstanding = useRef<string | undefined>(undefined);
+  const generation = useRef(0);
+  const editBase = useRef<number | null>(null);
+  const savedKey = useRef<string | null>(null);
+  const localEdit = useRef(false);
+  const [alternate, setAlternate] = useState<string | null>(null);
   const newest = messages.at(-1)?.id;
 
   const view = useRef<ChatView>({ draft: "", draftRevision: 0, anchorId: null, anchorOffset: 0, revision: 0 });
@@ -177,42 +194,64 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
   const suppressScroll = useRef(0);
 
   const saveView = useCallback(async (patch: Partial<ChatView>, keepalive = false) => {
+    const epoch = generation.current;
     writeCount.current++;
     const task = writes.current.catch(() => {}).then(async () => {
       try {
+        // Discard superseded edits rather than queueing a timeout per keystroke.
+        if (epoch !== generation.current || inFlight.current) return;
+        if (patch.draft !== undefined && patch.draft !== draft.current) return;
+        outstanding.current = patch.draft;
         const result = await api<ChatView>(`/api/chats/${chatId}/view`, { method: "PATCH", keepalive, headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...patch, revision: view.current.revision }) });
+          body: JSON.stringify({ ...patch, revision: view.current.revision }) }, 8000);
+        if (epoch !== generation.current) return;
         view.current = result;
         setInputLanguage(result.inputLanguage || "en");
-        if (patch.draft !== undefined && draft.current === patch.draft) { dirty.current = false; setDraftStatus("Draft saved"); }
+        if (patch.draft !== undefined && draft.current === patch.draft && result.draft === patch.draft) {
+          editBase.current = result.draftRevision;
+          savedKey.current = `draft-${chatId}-${result.draftRevision}`;
+          dirty.current = false; setDraftStatus("Draft saved"); }
         return result;
       } catch (error) {
+        if (epoch !== generation.current) return;
         if (error instanceof ChatRequestError && error.status === 409) {
           const latest = await api<ChatView>(`/api/chats/${chatId}/view`);
-          view.current = latest; setInputLanguage(latest.inputLanguage || "en"); draft.current = latest.draft; dirty.current = false;
-          retryKey.current = null;
-          clearTimeout(draftTimer.current); setText(latest.draft); restore.current = latest;
-          setDraftStatus("Latest saved draft restored");
+          if (epoch !== generation.current) return;
+          view.current = latest;
+          setInputLanguage(latest.inputLanguage || "en");
+          // A timed-out PATCH may have committed before its response was lost.
+          if (patch.draft !== undefined && latest.draft === patch.draft) {
+            if (draft.current === latest.draft) { dirty.current = false; setDraftStatus("Draft saved"); }
+            return latest;
+          }
+          restore.current = latest;
         }
-        else if (patch.draft !== undefined) setDraftStatus("Draft not saved");
+        if (patch.draft !== undefined) {
+          diagnose("draft", error, chatId);
+          setDraftStatus("Draft not saved. Your text is still here.");
+        }
         setError(error instanceof Error ? error.message : "Unable to save view.");
         throw error;
-      } finally { writeCount.current--; refreshConnections(); }
+      } finally { outstanding.current = undefined; writeCount.current--; refreshConnections(); }
     });
     writes.current = task;
     return task;
   }, [chatId]);
   function editDraft(value: string) {
-    draft.current = value; dirty.current = true; setText(value); retryKey.current = null;
+    setDelivery("");
+    editBase.current ??= view.current.draftRevision;
+    setAlternate(null); savedKey.current = null; localEdit.current = true;
+    draft.current = value; dirty.current = true; setText(value); outbox.delete(outboxId);
     setDraftStatus("Saving draft…");
     clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(() => { void saveView({ draft: draft.current }).catch(() => {}); }, 350);
   }
   const flushDraft = useCallback(async () => {
+    if (inFlight.current || outbox.has(outboxId)) return;
     clearTimeout(draftTimer.current);
     await writes.current.catch(() => {});
     if (dirty.current) await saveView({ draft: draft.current });
-  }, [saveView]);
+  }, [saveView, outboxId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -230,19 +269,31 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
         const saved = await api<ChatView & { inviteToken?: string }>(`/api/chats/${chatId}/view`, { signal: controller.signal });
         if (saved.inviteToken) setInvitation(`${window.location.origin}/invite/${saved.inviteToken}`);
         else if ("inviteToken" in saved) setInvitation("");
-        if (!dirty.current && !writeCount.current && saved.revision >= view.current.revision) {
-          if (saved.draftRevision !== view.current.draftRevision || saved.draft !== draft.current) retryKey.current = null;
-          if (first || saved.anchorId !== view.current.anchorId || saved.anchorOffset !== view.current.anchorOffset) restore.current = saved;
-          view.current = saved; setInputLanguage(saved.inputLanguage || "en"); draft.current = saved.draft; setText(saved.draft); setDraftStatus("Draft saved");
+        const pending = outbox.get(outboxId);
+        if (first && pending && !inFlight.current) {
+          draft.current = pending.text; setText(pending.text); setFile(pending.file);
+          setDelivery("Send not confirmed. Press Send to retry.");
         }
+        if (!inFlight.current && !dirty.current && !writeCount.current && saved.revision >= view.current.revision) {
+          if (first || saved.anchorId !== view.current.anchorId || saved.anchorOffset !== view.current.anchorOffset) restore.current = saved;
+          view.current = saved; setInputLanguage(saved.inputLanguage || "en");
+          if (pending || (localEdit.current && draft.current && saved.draft !== draft.current)) {
+            setAlternate(saved.draft !== draft.current ? saved.draft : null);
+          } else {
+            setAlternate(null);
+            if (saved.draft !== draft.current) setDelivery("");
+            draft.current = saved.draft; setText(saved.draft); setDraftStatus("Draft saved");
+          }
+        }
+        let nextCursor = cursor;
         let data = await api<{ messages: ChatMessage[] }>(`/api/chats/${chatId}/messages${cursor ? `?after=${cursor}` : ""}`, { signal: controller.signal });
         const incoming = [...data.messages];
-        if (data.messages.length) cursor = data.messages.at(-1)!.id;
+        if (data.messages.length) nextCursor = data.messages.at(-1)!.id;
         if (first) { oldest = data.messages[0]?.id || 0; setMoreHistory(data.messages.length === 100); }
         while (data.messages.length === 100 && !first) {
-          data = await api<{ messages: ChatMessage[] }>(`/api/chats/${chatId}/messages?after=${cursor}`, { signal: controller.signal });
+          data = await api<{ messages: ChatMessage[] }>(`/api/chats/${chatId}/messages?after=${nextCursor}`, { signal: controller.signal });
           incoming.push(...data.messages);
-          if (data.messages.length) cursor = data.messages.at(-1)!.id;
+          if (data.messages.length) nextCursor = data.messages.at(-1)!.id;
         }
         const anchor = restore.current?.anchorId;
         while (anchor && oldest && anchor < oldest) {
@@ -252,11 +303,29 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
           setMoreHistory(older.messages.length === 100);
         }
         if (controller.signal.aborted) return;
+        // A second device may have sent the shared draft. Only clear it on message evidence.
+        const confirmed = outbox.get(outboxId);
+        if (confirmed && incoming.some(m => m.senderId === user.id && m.clientKey === confirmed.key)) {
+          observedKey.current = confirmed.key;
+        }
+        if (!inFlight.current && confirmed && observedKey.current === confirmed.key) {
+          outbox.delete(outboxId);
+          dirty.current = false; editBase.current = null; localEdit.current = false; draft.current = "";
+          setText(""); setFile(null); setAlternate(null); setDelivery("Sent"); setError("");
+        }
+        if (!first && !dirty.current && !inFlight.current && !outbox.has(outboxId) &&
+          localEdit.current && !saved.draft && incoming.some(m => m.senderId === user.id && m.clientKey === savedKey.current && m.text === draft.current.trim())) {
+          editBase.current = null; localEdit.current = false; draft.current = ""; setText(""); setAlternate(null);
+        }
+        cursor = nextCursor;
         const initialLoad = first;
         setMessages(previous => mergeMessages(initialLoad ? [] : previous, incoming));
         first = false; setLoaded(true); setConnectionError("");
       } catch (error) {
-        if (!controller.signal.aborted) setConnectionError(error instanceof Error ? error.message : "Unable to load messages.");
+        if (!controller.signal.aborted) {
+          diagnose("poll", error, chatId);
+          setConnectionError("Chat refresh interrupted. Retrying automatically.");
+        }
       } finally {
         busy = false;
         if (!controller.signal.aborted) { timer = setTimeout(poll, again ? 0 : 15000); again = false; }
@@ -264,8 +333,11 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
     }
     const update = () => { void poll(); };
     const flush = (event: Event) => { (event as CustomEvent<Promise<unknown>[]>).detail.push(flushDraft()); };
+    const recoverDraft = () => {
+      if (dirty.current && !writeCount.current && !inFlight.current && !outbox.has(outboxId)) void flushDraft().catch(() => {});
+    };
     const saveBeforeLeaving = () => {
-      if (!dirty.current || writeCount.current) return;
+      if (!dirty.current || writeCount.current || inFlight.current || outbox.has(outboxId)) return;
       // Browser keepalive allows the final small text edit to finish on handoff.
       clearTimeout(draftTimer.current);
       void saveView({ draft: draft.current }, true).catch(() => {});
@@ -273,6 +345,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
     const hidden = () => { if (document.visibilityState === "hidden") saveBeforeLeaving(); };
     window.addEventListener("pchat:invalidate", update);
     window.addEventListener("pchat:flush", flush);
+    window.addEventListener("online", recoverDraft);
     window.addEventListener("pagehide", saveBeforeLeaving);
     document.addEventListener("visibilitychange", hidden);
     void poll();
@@ -280,10 +353,11 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
       controller.abort(); clearTimeout(timer); clearTimeout(draftTimer.current); clearTimeout(scrollTimer.current);
       window.removeEventListener("pchat:invalidate", update);
       window.removeEventListener("pchat:flush", flush);
+      window.removeEventListener("online", recoverDraft);
       window.removeEventListener("pagehide", saveBeforeLeaving);
       document.removeEventListener("visibilitychange", hidden);
     };
-  }, [chatId, preferredLanguage, flushDraft, saveView]);
+  }, [chatId, preferredLanguage, flushDraft, saveView, user.id, outboxId]);
 
   const requestTranslation = useCallback(async (ids: number[], retry = false, signal?: AbortSignal) => {
     const requestedLanguage = readingLanguage.current;
@@ -369,25 +443,58 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (sending || !loaded || (!text.trim() && !file)) return;
+    if (inFlight.current || sending || !loaded || (!text.trim() && !file)) return;
+    inFlight.current = true;
     setSending(true);
+    setDelivery("Sending...");
     setError("");
-    const form = new FormData();
-    try { await flushDraft(); } catch { setSending(false); return; }
-    retryKey.current ||= file ? crypto.randomUUID() : `draft-${chatId}-${view.current.draftRevision}`;
-    form.set("draftRevision", String(view.current.draftRevision));
-    form.set("clientKey", retryKey.current);
-    form.set("text", text);
-    form.set("sourceLanguage", view.current.inputLanguage || "en");
-    if (file) form.set("file", file);
+    clearTimeout(draftTimer.current);
+    generation.current++;
+    const slow = setTimeout(() => diagnose("slow-send", undefined, chatId), 5000);
     try {
-      await api(`/api/chats/${chatId}/messages`, { method: "POST", body: form });
-      dirty.current = false; draft.current = ""; setText(""); setFile(null); retryKey.current = null;
+      const item = outbox.get(outboxId) ?? {
+        text, file, revision: editBase.current ?? view.current.draftRevision,
+        key: !file && !dirty.current && text === view.current.draft
+          ? `draft-${chatId}-${view.current.draftRevision}` : crypto.randomUUID(),
+        pending: outstanding.current, language: inputLanguage,
+      };
+      observedKey.current = undefined;
+      outbox.set(outboxId, item);
+      const form = new FormData();
+      form.set("directSend", "1");
+      form.set("draftRevision", String(item.revision));
+      if (item.pending !== undefined) form.set("pendingDraft", item.pending);
+      form.set("clientKey", item.key);
+      form.set("text", item.text);
+      form.set("sourceLanguage", item.language);
+      if (item.file) form.set("file", item.file);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const ack = await api<{ id: number; savedView?: ChatView }>(
+            `/api/chats/${chatId}/messages`, { method: "POST", body: form }, item.file ? 120000 : 15000);
+          if (!Number.isSafeInteger(ack.id) || ack.id <= 0) throw new Error("Invalid send confirmation.");
+          if (ack.savedView) view.current = ack.savedView;
+          break;
+        } catch (error) {
+          if (observedKey.current === item.key) break;
+          diagnose("send", error, chatId);
+          if (attempt >= 1 || !transient(error)) throw error;
+          diagnose("retry", error, chatId);
+          setDelivery("Connection interrupted. Retrying...");
+          await new Promise(resolve => setTimeout(resolve, 750));
+        }
+      }
+      if (outbox.get(outboxId) === item) outbox.delete(outboxId);
+      editBase.current = null; localEdit.current = false; setAlternate(null);
+      dirty.current = false; draft.current = ""; setText(""); setFile(null);
+      setError(""); setDelivery("Sent");
       refreshConnections();
       if (input.current) input.current.value = "";
       nearBottom.current = true;
-    } catch (error) { setError(error instanceof Error ? error.message : "Message was not sent. Try again."); }
-    finally { setSending(false); }
+    } catch (error) {
+      setDelivery("Send not confirmed. Press Send to retry.");
+      setError(error instanceof Error ? error.message : "Message was not sent. Try again.");
+    } finally { clearTimeout(slow); inFlight.current = false; setSending(false); }
   }
 
   const canSend = loaded && !sending && Boolean(text.trim() || file);
@@ -427,6 +534,11 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
       {(error || connectionError) && <p className="px-5 py-2 text-sm text-red-600" role="alert">{error || connectionError} {connectionError && <Link href="/" className="underline">Return home</Link>}</p>}
       <form onSubmit={send} className="border-t border-foreground/10 p-4">
         <p className="mb-2 text-xs text-foreground/70">Writing in {languageLabels[inputLanguage]}</p>
+        {alternate !== null && <p className="mb-2 text-sm">Draft changed elsewhere. Your text was kept.{" "}
+          <button type="button" disabled={sending} className="underline" onClick={() => {
+            outbox.delete(outboxId); editBase.current = null; localEdit.current = false; dirty.current = false;
+            draft.current = alternate; setText(alternate); setAlternate(null); setError(""); setDelivery("");
+          }}>Use synced draft</button></p>}
         <label htmlFor={messageId} className="sr-only">Message</label>
         <textarea id={messageId} value={text} maxLength={10000} rows={2} disabled={sending || !loaded} lang={inputLanguage} placeholder={inputLanguage === "es" ? "Escribe un mensaje…" : "Write a message…"} aria-describedby="message-keyboard-hint" className="w-full resize-none rounded-xl border border-foreground/20 bg-background p-3" onChange={(event) => editDraft(event.target.value)} onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -435,20 +547,20 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
           }
         }} />
         <p id="message-keyboard-hint" className="mt-1 text-xs text-foreground/60">Enter to send · Shift+Enter for a new line</p>
-        <p className="mt-1 text-xs text-foreground/60" aria-live="polite">{draftStatus}</p>
+        <p className="mt-1 text-xs text-foreground/60" aria-live="polite">{delivery || draftStatus}</p>
         <div className="mt-2 flex flex-wrap items-center gap-3">
           <label className={`${button} cursor-pointer`}>Attach image or video
             <input ref={input} aria-label="Attach image or video" type="file" className="sr-only" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm" disabled={sending} onChange={(event) => {
               const chosen = event.target.files?.[0] || null;
               if (chosen && chosen.size > 25 * 1024 * 1024) { setError("The attachment exceeds 25 MB."); event.target.value = ""; return; }
-              setFile(chosen); setError(""); retryKey.current = null;
+              setFile(chosen); setDelivery(""); setError(""); outbox.delete(outboxId);
             }} />
           </label>
           <span className="text-xs text-foreground/60">Up to 25 MB</span>
           <button type="submit" disabled={!canSend} className={`${button} ml-auto bg-teal-700 text-white hover:bg-teal-800`}>{sending ? "Sending…" : "Send"}</button>
           <button type="button" className={button} onClick={() => window.location.replace("https://google.com/news")}>Quit</button>
         </div>
-        {file && <div className="mt-2 flex items-center gap-3 text-sm"><span className="min-w-0 truncate">{file.name}</span><button type="button" className="underline" disabled={sending} onClick={() => { setFile(null); if (input.current) input.current.value = ""; retryKey.current = null; }}>Remove</button></div>}
+        {file && <div className="mt-2 flex items-center gap-3 text-sm"><span className="min-w-0 truncate">{file.name}</span><button type="button" className="underline" disabled={sending} onClick={() => { setFile(null); setDelivery(""); if (input.current) input.current.value = ""; outbox.delete(outboxId); }}>Remove</button></div>}
       </form>
     </section>
   );

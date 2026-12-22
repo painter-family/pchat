@@ -161,6 +161,7 @@ export class ChatStore {
       ORDER BY m.id ${newer ? "ASC" : "DESC"} LIMIT 100`).all(...(after || before ? [chatId, after || before] : [chatId]));
     if (!newer) rows.reverse();
     return rows.map((row) => ({ id: Number(row.id), chatId: String(row.chat_id), senderId: String(row.sender_id),
+      ...(row.sender_id === userId ? { clientKey: String(row.client_key) } : {}),
       senderName: String(row.sender_name), text: String(row.text), sourceLanguage: row.source_language === "es" ? "es" : "en", createdAt: Number(row.created_at),
       attachment: row.attachment_id ? { id: String(row.attachment_id), name: String(row.attachment_name), mime: String(row.mime), size: Number(row.size) } : null }));
   }

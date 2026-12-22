@@ -8,7 +8,7 @@ export default function AuthErrorPage() {
         Google sign-in could not be completed. Try again, or contact the app owner
         if the problem continues.
       </p>
-      <Link className="mt-6 underline underline-offset-4" href="/">Back to pchat</Link>
+      <Link className="mt-6 underline underline-offset-4" href="/">Back to WorldTalk</Link>
     </main>
   );
 }
