@@ -7,6 +7,7 @@ export type ChatSummary = {
   handle?: string;
   joined: boolean;
   owned?: boolean;
+  disabled?: boolean;
   updatedAt: number;
   lastMessage: string;
   inputLanguage?: Language;
@@ -21,6 +22,10 @@ export type ChatMessage = {
   senderId: string;
   senderName: string;
   senderIp?: string;
+  compose_ms?: number | null;
+  input_ms?: number | null;
+  send_ms?: number | null;
+  receipt_ms?: number | null;
   clientKey?: string;
   text: string;
   sourceLanguage?: Language;

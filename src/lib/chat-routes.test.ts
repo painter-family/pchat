@@ -120,3 +120,65 @@ test("diagnostics require membership credentials and log only approved metadata"
     expect(log).toHaveBeenCalledTimes(1);
   } finally { log.mockRestore(); }
 });
+
+test("sender timings and peer receipts merge and only the owner controls IP visibility", async () => {
+  const { PATCH } = await import("@/app/api/chats/[id]/messages/route");
+  const { id, token } = store.createChat(user);
+  const peer = { ...user, id: "peer", email: "peer@example.com" };
+  store.joinChat(token, peer);
+  const message = store.sendMessage(id, user, "test", "a", undefined, "en", "192.0.2.1");
+  const url = base + "/api/chats/" + id + "/messages";
+  const ctx = { params: Promise.resolve({ id }) };
+  const patch = (body: object) => PATCH(new Request(url, { method: "PATCH", headers: { Origin: base },
+    body: JSON.stringify(body) }), ctx);
+  expect((await patch({ received: [message.id] })).status).toBe(200);
+  expect(store.messages(id, user.id)[0].receipt_ms).toBeUndefined();
+  expect((await patch({ showIp: false })).status).toBe(200);
+  vi.mocked(auth).mockResolvedValue({ user: peer } as never);
+  expect((await patch({ showIp: true })).status).toBe(403);
+  expect((await patch({ received: [message.id] })).status).toBe(200);
+  expect(store.messages(id, peer.id)[0].senderIp).toBeUndefined();
+  vi.mocked(auth).mockResolvedValue({ user } as never);
+  expect((await patch({ id: message.id, compose: 500, input: 12, send: 81 })).status).toBe(200);
+  const page = await (await readMessages(new Request(url + "?after=" + message.id), ctx)).json();
+  expect(page.updates[0]).toMatchObject({ senderIp: null, input_ms: 12, send_ms: 81, receipt_ms: expect.any(Number) });
+  expect((await patch({ showIp: true })).status).toBe(200);
+  expect(store.messages(id, peer.id)[0].senderIp).toBe("192.0.2.1");
+});
+
+test("mixed-case shared links resolve without exposing private chats", async () => {
+  const { sharedChatKey, createLinkChat } = await import("./link-chat");
+  await createLinkChat(user, "PaulTest");
+  expect(await sharedChatKey("paultest")).toBe("PaulTest");
+  expect(await sharedChatKey("PAULTEST")).toBe("PaulTest");
+  expect(await sharedChatKey(store.createChat(user).id)).toBeUndefined();
+  expect(await sharedChatKey("missing")).toBeUndefined();
+});
+
+test("owner can suspend and restore a full page, then retire it without erasing history", async () => {
+  const { PATCH } = await import("@/app/api/chats/[id]/state/route");
+  const { createLinkChat, joinLinkChat } = await import("./link-chat");
+  const { id } = await createLinkChat(user, "history");
+  const peer = { ...user, id: "bob", email: "bob@example.com" };
+  await joinLinkChat(id, peer);
+  for (let i = 0; i < 100; i++) store.sendMessage(id, user, "history", String(i));
+  const ctx = { params: Promise.resolve({ id }) };
+  const state = (state: string) => PATCH(new Request(base + "/api/chats/history/state", {
+    method: "PATCH", headers: { Origin: base }, body: JSON.stringify({ state }),
+  }), ctx);
+  vi.mocked(auth).mockResolvedValue({ user: peer } as never);
+  expect((await state("deleted")).status).toBe(403);
+  vi.mocked(auth).mockResolvedValue({ user } as never);
+  expect((await state("disabled")).status).toBe(200);
+  expect(store.listChats(user.id)[0].disabled).toBe(true);
+  expect(store.listChats(peer.id)).toHaveLength(0);
+  expect(() => store.messages(id, peer.id)).toThrow();
+  await expect(joinLinkChat(id, peer)).rejects.toThrow();
+  expect((await state("enabled")).status).toBe(200);
+  const response = await readMessages(new Request(base + "/api/chats/history/messages"), ctx);
+  expect((await response.json()).messages).toHaveLength(100);
+  expect((await state("deleted")).status).toBe(200);
+  expect(store.listChats(user.id)).toHaveLength(0);
+  expect((await state("enabled")).status).toBe(403);
+  expect(store.db.prepare("SELECT count(*) n FROM messages WHERE chat_id=?").get(id)?.n).toBe(100);
+});

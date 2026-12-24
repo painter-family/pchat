@@ -36,10 +36,17 @@ export async function createLinkChat(user: ChatUser, key: unknown) {
   return { id };
 }
 
+export async function sharedChatKey(id: string) {
+  const row = await (await userSessions()).first<{ id: string }>(
+    `SELECT id FROM chats WHERE id=? COLLATE NOCASE
+     AND EXISTS (SELECT 1 FROM link_profiles WHERE chat_id=chats.id)`, [id]);
+  return row?.id;
+}
+
 export async function linkProfile(id: string, userId: string) {
   return (await userSessions()).first<{ handle: string | null }>(
     `SELECT (SELECT handle FROM link_profiles WHERE chat_id=? AND user_id=?) AS handle
-     FROM link_profiles WHERE chat_id=? LIMIT 1`, [id, userId, id]);
+     FROM link_profiles WHERE chat_id=? AND chat_id NOT IN (SELECT chat_id FROM inactive_chats) LIMIT 1`, [id, userId, id]);
 }
 
 export async function joinLinkChat(id: string, user: ChatUser) {

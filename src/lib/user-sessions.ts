@@ -83,7 +83,7 @@ export class UserSessions {
     return { selectedChatId: row?.selected_chat_id || null, revision: row?.revision || 0 };
   }
   async selectChat(user: ChatUser, id: string | null, initialize = false) {
-    if (id && !await this.first("SELECT 1 FROM members WHERE chat_id=? AND user_id=?", [id, user.id])) throw new ChatError("Chat not found.", 404);
+    if (id && !await this.first("SELECT 1 FROM active_members WHERE chat_id=? AND user_id=?", [id, user.id])) throw new ChatError("Chat not found.", 404);
     await this.batch([
       { sql: "INSERT INTO users VALUES(?,?,?) ON CONFLICT(id) DO NOTHING", values: [user.id, user.name, user.email] },
       { sql: `INSERT INTO user_views VALUES(?,?,1) ON CONFLICT(user_id) DO UPDATE SET
@@ -92,13 +92,13 @@ export class UserSessions {
     return this.userView(user.id);
   }
   async chatView(chatId: string, userId: string): Promise<ChatView> {
-    if (!await this.first("SELECT 1 FROM members WHERE chat_id=? AND user_id=?", [chatId, userId])) throw new ChatError("Chat not found.", 404);
+    if (!await this.first("SELECT 1 FROM active_members WHERE chat_id=? AND user_id=?", [chatId, userId])) throw new ChatError("Chat not found.", 404);
     const row = await this.first<{ input_language: "en" | "es"; draft: string; draft_revision: number; anchor_id: number | null; anchor_offset: number; revision: number }>(
       "SELECT draft,draft_revision,anchor_id,anchor_offset,revision,input_language FROM chat_views WHERE user_id=? AND chat_id=?", [userId, chatId]);
     return { inputLanguage: row?.input_language || "en", draft: row?.draft || "", draftRevision: row?.draft_revision || 0, anchorId: row?.anchor_id ?? null, anchorOffset: row?.anchor_offset || 0, revision: row?.revision || 0 };
   }
   async updateChatView(chatId: string, userId: string, expectedRevision: number, patch: Partial<Pick<ChatView, "draft" | "anchorId" | "anchorOffset" | "inputLanguage">>) {
-    if (!await this.first("SELECT 1 FROM members WHERE chat_id=? AND user_id=?", [chatId, userId])) throw new ChatError("Chat not found.", 404);
+    if (!await this.first("SELECT 1 FROM active_members WHERE chat_id=? AND user_id=?", [chatId, userId])) throw new ChatError("Chat not found.", 404);
     const fields: string[] = [];
     const values: Values = [];
     if (patch.draft !== undefined) { fields.push("draft=?", "draft_revision=draft_revision+1"); values.push(patch.draft); }

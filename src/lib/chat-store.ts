@@ -60,6 +60,11 @@ export class ChatStore {
       this.db.exec("ALTER TABLE messages ADD COLUMN sender_ip TEXT");
     }
     this.db.exec(LANGUAGE_SCHEMA);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS hidden_ips(chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS message_metrics(
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  compose_ms INTEGER, input_ms INTEGER, send_ms INTEGER, receipt_ms INTEGER
+);`);
   }
 
   private transaction<T>(fn: () => T): T {
@@ -74,7 +79,7 @@ export class ChatStore {
   }
 
   requireMember(chatId: string, userId: string) {
-    if (!this.db.prepare("SELECT 1 FROM members WHERE chat_id=? AND user_id=?").get(chatId, userId)) {
+    if (!this.db.prepare("SELECT 1 FROM active_members WHERE chat_id=? AND user_id=?").get(chatId, userId)) {
       throw new ChatError("Chat not found.", 404);
     }
   }
@@ -109,10 +114,10 @@ export class ChatStore {
   joinChat(token: string, user: ChatUser) {
     if (!/^[\w-]{43}$/.test(token)) throw new ChatError("Invitation not found.", 404);
     return this.transaction(() => {
-      const chat = this.db.prepare("SELECT id,invite_expires FROM chats WHERE invite_hash=?").get(hash(token));
+      const chat = this.db.prepare("SELECT id,invite_expires FROM chats c WHERE invite_hash=? AND c.id NOT IN (SELECT chat_id FROM inactive_chats)").get(hash(token));
       if (!chat) throw new ChatError("Invitation not found.", 404);
       const id = String(chat.id);
-      if (this.db.prepare("SELECT 1 FROM members WHERE chat_id=? AND user_id=?").get(id, user.id)) return id;
+      if (this.db.prepare("SELECT 1 FROM active_members WHERE chat_id=? AND user_id=?").get(id, user.id)) return id;
       if (Number(chat.invite_expires) < Date.now()) throw new ChatError("This invitation has expired. Ask for a new link.", 410);
       const count = Number(this.db.prepare("SELECT COUNT(*) AS n FROM members WHERE chat_id=?").get(id)?.n);
       if (count >= 2) throw new ChatError("This invitation has already been used by another person.", 409);
@@ -125,10 +130,10 @@ export class ChatStore {
 
   invitation(token: string, userId: string) {
     if (!/^[\w-]{43}$/.test(token)) throw new ChatError("Invitation not found.", 404);
-    const chat = this.db.prepare(`SELECT c.id,c.invite_expires,u.name FROM chats c JOIN users u ON u.id=c.owner_id WHERE invite_hash=?`).get(hash(token));
+    const chat = this.db.prepare(`SELECT c.id,c.invite_expires,u.name FROM chats c JOIN users u ON u.id=c.owner_id WHERE invite_hash=? AND c.id NOT IN (SELECT chat_id FROM inactive_chats)`).get(hash(token));
     if (!chat) throw new ChatError("Invitation not found.", 404);
     const id = String(chat.id);
-    if (this.db.prepare("SELECT 1 FROM members WHERE chat_id=? AND user_id=?").get(id, userId)) return { id, joined: true, name: String(chat.name) };
+    if (this.db.prepare("SELECT 1 FROM active_members WHERE chat_id=? AND user_id=?").get(id, userId)) return { id, joined: true, name: String(chat.name) };
     if (Number(chat.invite_expires) < Date.now()) throw new ChatError("This invitation has expired. Ask for a new link.", 410);
     if (Number(this.db.prepare("SELECT COUNT(*) AS n FROM members WHERE chat_id=?").get(id)?.n) >= 2) {
       throw new ChatError("This invitation has already been used by another person.", 409);
@@ -149,23 +154,26 @@ export class ChatStore {
       (SELECT handle FROM link_profiles WHERE chat_id=c.id AND user_id=m.user_id) AS handle,
       (SELECT u.name FROM members p JOIN users u ON u.id=p.user_id WHERE p.chat_id=c.id AND p.user_id<>?) AS peer,
       (SELECT COUNT(*) FROM members WHERE chat_id=c.id) AS count,
-      (SELECT CASE WHEN text<>'' THEN text ELSE 'Attachment' END FROM messages WHERE chat_id=c.id ORDER BY id DESC LIMIT 1) AS last_message
-      FROM chats c JOIN members m ON m.chat_id=c.id WHERE m.user_id=? ORDER BY c.updated_at DESC,c.id`)
+      (SELECT CASE WHEN text<>'' THEN text ELSE 'Attachment' END FROM messages WHERE chat_id=c.id ORDER BY id DESC LIMIT 1) AS last_message,i.chat_id AS disabled
+      FROM chats c JOIN members m ON m.chat_id=c.id LEFT JOIN inactive_chats i ON i.chat_id=c.id
+      WHERE m.user_id=? AND (i.chat_id IS NULL OR (i.deleted=0 AND c.owner_id=m.user_id)) ORDER BY c.updated_at DESC,c.id`)
       .all(userId, userId).map((row) => ({ id: String(row.id), ...(row.handle ? { handle: String(row.handle) } : {}), title: row.handle ? String(row.id) : row.peer ? String(row.peer) : "Waiting for a friend",
-        joined: Number(row.count) === 2, owned: row.owner_id === userId, updatedAt: Number(row.updated_at), lastMessage: String(row.last_message ?? "No messages yet") }));
+        joined: Number(row.count) === 2, owned: row.owner_id === userId, ...(row.disabled ? { disabled: true } : {}), updatedAt: Number(row.updated_at), lastMessage: row.disabled ? "Conversation disabled" : String(row.last_message ?? "No messages yet") }));
   }
 
   messages(chatId: string, userId: string, { after = 0, before = 0 } = {}): ChatMessage[] {
     this.requireMember(chatId, userId);
     const newer = after > 0;
-    const rows = this.db.prepare(`SELECT m.*,COALESCE((SELECT handle FROM link_profiles WHERE chat_id=m.chat_id AND user_id=m.sender_id),u.name) AS sender_name,a.id AS attachment_id,a.name AS attachment_name,a.mime,a.size
-      FROM messages m JOIN users u ON u.id=m.sender_id LEFT JOIN attachments a ON a.message_id=m.id
+    const rows = this.db.prepare(`SELECT m.*,d.compose_ms,d.input_ms,d.send_ms,d.receipt_ms,h.chat_id AS hidden,COALESCE((SELECT handle FROM link_profiles WHERE chat_id=m.chat_id AND user_id=m.sender_id),u.name) AS sender_name,a.id AS attachment_id,a.name AS attachment_name,a.mime,a.size
+      FROM messages m LEFT JOIN message_metrics d ON d.message_id=m.id LEFT JOIN hidden_ips h ON h.chat_id=m.chat_id JOIN users u ON u.id=m.sender_id LEFT JOIN attachments a ON a.message_id=m.id
       WHERE m.chat_id=? ${newer ? "AND m.id>?" : before > 0 ? "AND m.id<?" : ""}
       ORDER BY m.id ${newer ? "ASC" : "DESC"} LIMIT 100`).all(...(after || before ? [chatId, after || before] : [chatId]));
     if (!newer) rows.reverse();
     return rows.map((row) => ({ id: Number(row.id), chatId: String(row.chat_id), senderId: String(row.sender_id),
       ...(row.sender_id === userId ? { clientKey: String(row.client_key) } : {}),
-      ...(typeof row.sender_ip === "string" ? { senderIp: row.sender_ip } : {}),
+      ...(row.send_ms != null ? { compose_ms: Number(row.compose_ms), input_ms: Number(row.input_ms), send_ms: Number(row.send_ms) } : {}),
+      ...(row.receipt_ms != null ? { receipt_ms: Number(row.receipt_ms) } : {}),
+      ...(!row.hidden && typeof row.sender_ip === "string" ? { senderIp: row.sender_ip } : {}),
       senderName: String(row.sender_name), text: String(row.text), sourceLanguage: row.source_language === "es" ? "es" : "en", createdAt: Number(row.created_at),
       attachment: row.attachment_id ? { id: String(row.attachment_id), name: String(row.attachment_name), mime: String(row.mime), size: Number(row.size) } : null }));
   }
@@ -192,7 +200,7 @@ export class ChatStore {
 
   attachment(id: string, userId: string): StoredAttachment {
     const row = this.db.prepare(`SELECT a.*,m.chat_id FROM attachments a JOIN messages m ON m.id=a.message_id
-      JOIN members p ON p.chat_id=m.chat_id WHERE a.id=? AND p.user_id=?`).get(id, userId);
+      JOIN active_members p ON p.chat_id=m.chat_id WHERE a.id=? AND p.user_id=?`).get(id, userId);
     if (!row) throw new ChatError("Attachment not found.", 404);
     return { id: String(row.id), name: String(row.name), mime: String(row.mime), size: Number(row.size), storageName: String(row.storage_name) };
   }

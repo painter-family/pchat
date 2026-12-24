@@ -1,5 +1,12 @@
 // Offline SQLite uses the same additional tables as D1 migration 0002.
 export const SESSION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS inactive_chats (
+  chat_id TEXT PRIMARY KEY REFERENCES chats(id),
+  deleted INTEGER NOT NULL CHECK(deleted IN (0,1))
+);
+CREATE VIEW IF NOT EXISTS active_members AS SELECT * FROM members
+WHERE chat_id NOT IN (SELECT chat_id FROM inactive_chats);
+
 CREATE TABLE IF NOT EXISTS google_accounts (subject TEXT PRIMARY KEY, user_id TEXT UNIQUE NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS user_aliases (alias_id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS user_views (user_id TEXT PRIMARY KEY REFERENCES users(id), selected_chat_id TEXT REFERENCES chats(id), revision INTEGER NOT NULL DEFAULT 0);

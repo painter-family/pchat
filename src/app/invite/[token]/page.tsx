@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { userSessions } from "@/lib/user-sessions";
 import { Suspense } from "react";
 import { connection } from "next/server";
 import { redirect } from "next/navigation";
@@ -11,6 +13,8 @@ import { joinInvitation } from "../actions";
 async function Invitation({ params }: { params: Promise<{ token: string }> }) {
   await connection();
   const { token } = await params;
+  if (await (await userSessions()).first("SELECT 1 FROM chats JOIN inactive_chats ON chat_id=id WHERE invite_hash=?",
+    [createHash("sha256").update(token).digest("hex")])) return <main className="p-8">The owner has disabled this conversation.</main>;
   const user = await currentChatUser();
   if (!user) return <Welcome configured={isGoogleAuthConfigured()} returnTo={`/invite/${token}`} invitation />;
   let invite;

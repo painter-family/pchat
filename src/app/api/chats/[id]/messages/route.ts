@@ -15,7 +15,13 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     if (![after, before].every((value) => Number.isSafeInteger(value) && value >= 0) || (after && before)) {
       throw new ChatError("Invalid message cursor.");
     }
-    return Response.json({ messages: await (await chatLanguages()).decorate(await (await chatStore()).messages(id, user.id, { after, before }), user.id) });
+    const rows = await (await chatStore()).messages(id, user.id, { after, before });
+    const db = await userSessions();
+    const showIp = !await db.first("SELECT 1 FROM hidden_ips WHERE chat_id=?", [id]);
+    const updates = after ? await db.all(`SELECT m.id,CASE WHEN ? THEN m.sender_ip END AS senderIp,d.compose_ms,d.input_ms,d.send_ms,d.receipt_ms
+      FROM (SELECT id,sender_ip FROM messages WHERE chat_id=? AND id<=? ORDER BY id DESC LIMIT 100) m
+      LEFT JOIN message_metrics d ON d.message_id=m.id`, [Number(showIp), id, after]) : [];
+    return Response.json({ messages: await (await chatLanguages()).decorate(rows, user.id), showIp, updates });
   });
 }
 
@@ -66,5 +72,37 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       if (attachment && isChatError(error)) await discardUpload(attachment);
       throw error;
     }
+  });
+}
+
+export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  return chatApi(request, true, async user => {
+    const db = await userSessions();
+    await (await chatStore()).requireMember(id, user.id);
+    const body = await request.json().catch(() => null);
+    if (typeof body?.showIp === "boolean") {
+      if (!await db.first("SELECT 1 FROM chats WHERE id=? AND owner_id=?", [id, user.id]))
+        throw new ChatError("Only the chat owner can change IP visibility.", 403);
+      await db.batch([{ sql: body.showIp ? "DELETE FROM hidden_ips WHERE chat_id=?" :
+        "INSERT OR IGNORE INTO hidden_ips(chat_id) VALUES(?)", values: [id] }]);
+      await notifyUsers(await db.memberIds(id));
+    } else if (Array.isArray(body?.received) && body.received.length && body.received.length <= 100 &&
+      body.received.every((n: number) => Number.isSafeInteger(n) && n > 0)) {
+      // Both endpoints use server time. Includes the acknowledgement trip back.
+      await db.batch([{ sql: `INSERT INTO message_metrics(message_id,receipt_ms)
+        SELECT id,max(0,?-created_at) FROM messages WHERE chat_id=? AND sender_id<>?
+        AND id IN (SELECT value FROM json_each(?))
+        ON CONFLICT(message_id) DO UPDATE SET receipt_ms=excluded.receipt_ms WHERE receipt_ms IS NULL`,
+        values: [Date.now(), id, user.id, JSON.stringify(body.received)] }]);
+    } else if (Number.isSafeInteger(body?.id) && [body.compose, body.input, body.send].every(
+      n => Number.isSafeInteger(n) && n >= 0 && n <= 2147483647)) {
+      await db.batch([{ sql: `INSERT INTO message_metrics(message_id,compose_ms,input_ms,send_ms)
+        SELECT id,?,?,? FROM messages WHERE chat_id=? AND sender_id=? AND id=?
+        ON CONFLICT(message_id) DO UPDATE SET compose_ms=excluded.compose_ms,input_ms=excluded.input_ms,
+        send_ms=excluded.send_ms WHERE send_ms IS NULL`,
+        values: [body.compose, body.input, body.send, id, user.id, body.id] }]);
+    } else throw new ChatError("Invalid message update.");
+    return Response.json({ ok: true });
   });
 }

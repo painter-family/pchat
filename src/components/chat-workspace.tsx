@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useMemo, useId, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { LinkControls, NewLinkChat } from "./link-chat";
 import Link from "next/link";
 import Image from "next/image";
@@ -98,7 +98,7 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
     } catch (error) { setError(error instanceof Error ? error.message : "Unable to save language."); }
   }
 
-  const selected = chats.find((chat) => chat.id === selectedId) || initialChats.find((chat) => chat.id === selectedId);
+  const selected = chats.find((chat) => chat.id === selectedId);
   return (
     <main className="flex h-dvh min-h-0 flex-col bg-background sm:flex-row">
       <aside className="flex max-h-[32dvh] w-full shrink-0 flex-col overflow-y-auto sm:max-h-none border-b border-foreground/10 bg-foreground/[0.025] sm:w-72 sm:border-r sm:border-b-0" aria-label="Chat navigation">
@@ -115,7 +115,7 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
           {chats.length === 0 && <p className="p-3 text-sm text-foreground/60">Your conversations will appear here.</p>}
           {chats.map((chat) => (
             <div key={chat.id} className={`relative rounded-xl ${selectedId === chat.id ? "bg-teal-700 text-white" : "hover:bg-foreground/5"}`}>
-                <Link href={`/chat/${chat.id}`} onClick={event => { event.preventDefault(); void selectChat(chat.id); }} aria-current={selectedId === chat.id ? "page" : undefined} className="block min-w-0 p-3 pr-14">
+                <Link href={`/chat/${chat.id}`} onClick={event => { event.preventDefault(); if (!chat.disabled) void selectChat(chat.id); }} aria-current={selectedId === chat.id ? "page" : undefined} className="block min-w-0 p-3 pr-14">
                   <span className="block truncate font-medium">{chat.title}</span>
                   <span className="mt-1 block truncate text-xs opacity-75">{chat.previewMessage?.translation?.status === "failed" ? chat.previewMessage.text : chat.lastMessage}</span>
                 </Link>
@@ -134,7 +134,7 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
         </div>
         {error && <p className="px-4 pb-4 text-sm text-red-600" role="alert">{error} <Link href="/" className="underline">Return home</Link></p>}
       </aside>
-      {selectedId ? <Conversation key={`${selectedId}:${viewer.id}`} chatId={selectedId} chat={selected} user={viewer} preferredLanguage={preferredLanguage} /> : (
+      {selectedId && (!selected || selected.disabled) ? <p className="p-8">The owner has disabled this conversation.</p> : selectedId ? <Conversation key={`${selectedId}:${viewer.id}`} chatId={selectedId} chat={selected} user={viewer} preferredLanguage={preferredLanguage} /> : (
         <section className="flex flex-1 flex-col items-center justify-center px-6 text-center">
           <h1 className="text-3xl font-semibold">Start a conversation</h1>
           <p className="mt-4 max-w-md text-foreground/60">Create a chat, share its link, and exchange messages, images, and videos with a friend.</p>
@@ -146,11 +146,26 @@ export function ChatWorkspace({ user, initialChats, selectedId, initialPreferred
 }
 
 // Keep the original payload and key across chat switches, never in persistent browser storage.
-type Outgoing = { text: string; file: File | null; key: string; revision: number; pending?: string; language: Language };
+function updateMessage(chatId: string, body: object) {
+  return api(`/api/chats/${chatId}/messages`, { method: "PATCH",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+type PageData = { messages: ChatMessage[]; updates?: ChatMessage[]; showIp?: boolean };
+type Outgoing = { compose: number; input: number; text: string; file: File | null; key: string; revision: number; pending?: string; language: Language };
 const outbox = new Map<string, Outgoing>();
 
 function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: string; chat?: ChatSummary; user: ChatUser; preferredLanguage: Language }) {
   const messageId = useId();
+  const [showIp, setShowIp] = useState(true);
+  const typing = useRef({ start: 0, peak: 0 });
+  const inputAt = useRef(0);
+  useLayoutEffect(() => {
+    if (inputAt.current) {
+      typing.current.peak = Math.max(typing.current.peak, performance.now() - inputAt.current);
+      inputAt.current = 0;
+    }
+  });
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [moreHistory, setMoreHistory] = useState(false);
@@ -237,7 +252,12 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
     writes.current = task;
     return task;
   }, [chatId]);
-  function editDraft(value: string) {
+  function editDraft(value: string, at: number) {
+    if (!value) typing.current = { start: 0, peak: 0 };
+    else {
+      typing.current.start ||= performance.now();
+      inputAt.current = at > 0 && at <= performance.now() ? at : performance.now();
+    }
     setDelivery("");
     editBase.current ??= view.current.draftRevision;
     setAlternate(null); savedKey.current = null; localEdit.current = true;
@@ -286,18 +306,20 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
           }
         }
         let nextCursor = cursor;
-        let data = await api<{ messages: ChatMessage[] }>(`/api/chats/${chatId}/messages${cursor ? `?after=${cursor}` : ""}`, { signal: controller.signal });
+        let data = await api<PageData>(`/api/chats/${chatId}/messages${cursor ? `?after=${cursor}` : ""}`, { signal: controller.signal });
+        const updates = new Map(data.updates?.map(row => [row.id, row]));
+        setShowIp(data.showIp !== false);
         const incoming = [...data.messages];
         if (data.messages.length) nextCursor = data.messages.at(-1)!.id;
         if (first) { oldest = data.messages[0]?.id || 0; setMoreHistory(data.messages.length === 100); }
         while (data.messages.length === 100 && !first) {
-          data = await api<{ messages: ChatMessage[] }>(`/api/chats/${chatId}/messages?after=${nextCursor}`, { signal: controller.signal });
+          data = await api<PageData>(`/api/chats/${chatId}/messages?after=${nextCursor}`, { signal: controller.signal });
           incoming.push(...data.messages);
           if (data.messages.length) nextCursor = data.messages.at(-1)!.id;
         }
         const anchor = restore.current?.anchorId;
         while (anchor && oldest && anchor < oldest) {
-          const older = await api<{ messages: ChatMessage[] }>(`/api/chats/${chatId}/messages?before=${oldest}`, { signal: controller.signal });
+          const older = await api<PageData>(`/api/chats/${chatId}/messages?before=${oldest}`, { signal: controller.signal });
           if (!older.messages.length) break;
           incoming.push(...older.messages); oldest = older.messages[0].id;
           setMoreHistory(older.messages.length === 100);
@@ -317,9 +339,13 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
           localEdit.current && !saved.draft && incoming.some(m => m.senderId === user.id && m.clientKey === savedKey.current && m.text === draft.current.trim())) {
           editBase.current = null; localEdit.current = false; draft.current = ""; setText(""); setAlternate(null);
         }
+        if (!first) {
+          const received = incoming.filter(m => m.senderId !== user.id && m.id > cursor && m.receipt_ms == null).map(m => m.id);
+          while (received.length) void updateMessage(chatId, { received: received.splice(0, 100) }).catch(() => {});
+        }
         cursor = nextCursor;
         const initialLoad = first;
-        setMessages(previous => mergeMessages(initialLoad ? [] : previous, incoming));
+        setMessages(previous => mergeMessages(initialLoad ? [] : previous.map(m => updates.has(m.id) ? { ...m, ...updates.get(m.id) } : m), incoming));
         first = false; setLoaded(true); setConnectionError("");
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -432,7 +458,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
     try {
       const height = scroll.current?.scrollHeight || 0;
       const top = scroll.current?.scrollTop || 0;
-      const data = await api<{ messages: ChatMessage[] }>(`/api/chats/${chatId}/messages?before=${messages[0].id}`);
+      const data = await api<PageData>(`/api/chats/${chatId}/messages?before=${messages[0].id}`);
       nearBottom.current = false;
       setMessages((previous) => mergeMessages(data.messages, previous));
       setMoreHistory(data.messages.length === 100);
@@ -453,6 +479,8 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
     const slow = setTimeout(() => diagnose("slow-send", undefined, chatId), 5000);
     try {
       const item = outbox.get(outboxId) ?? {
+        compose: typing.current.start ? Math.round(performance.now() - typing.current.start) : 0,
+        input: Math.round(typing.current.peak),
         text, file, revision: editBase.current ?? view.current.draftRevision,
         key: !file && !dirty.current && text === view.current.draft
           ? `draft-${chatId}-${view.current.draftRevision}` : crypto.randomUUID(),
@@ -470,9 +498,12 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
       if (item.file) form.set("file", item.file);
       for (let attempt = 0; ; attempt++) {
         try {
+          const started = performance.now();
           const ack = await api<{ id: number; savedView?: ChatView }>(
             `/api/chats/${chatId}/messages`, { method: "POST", body: form }, item.file ? 120000 : 15000);
           if (!Number.isSafeInteger(ack.id) || ack.id <= 0) throw new Error("Invalid send confirmation.");
+          void updateMessage(chatId, { id: ack.id, compose: item.compose, input: item.input,
+            send: Math.round(performance.now() - started) }).catch(() => {});
           if (ack.savedView) view.current = ack.savedView;
           break;
         } catch (error) {
@@ -487,6 +518,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
       if (outbox.get(outboxId) === item) outbox.delete(outboxId);
       editBase.current = null; localEdit.current = false; setAlternate(null);
       dirty.current = false; draft.current = ""; setText(""); setFile(null);
+      typing.current = { start: 0, peak: 0 };
       setError(""); setDelivery("Sent");
       refreshConnections();
       if (input.current) input.current.value = "";
@@ -499,23 +531,8 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
 
   const canSend = loaded && !sending && Boolean(text.trim() || file);
 
-  return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Conversation">
-      <header className="border-b border-foreground/10 px-5 py-4">
-        <h1 className="text-xl font-semibold">{chat?.title || "Conversation"}</h1>
-        {chat?.handle ? <LinkControls id={chatId} handle={chat.handle} /> : <>
-        <p className="mt-1 text-xs text-foreground/60">{chat?.joined ? "Private conversation · live updates" : "Invite a friend to join this chat"}</p>
-        {!chat?.joined && chat?.owned !== false && <button className={`${button} mt-3`} onClick={invite} disabled={inviting}>{inviting ? "Creating link…" : "Get invitation link"}</button>}
-        {invitation && !chat?.joined && <div className="mt-3 flex flex-wrap items-center gap-2">
-          <input aria-label="Invitation link" readOnly value={invitation} className="min-w-0 flex-1 rounded-lg border border-foreground/20 bg-background px-3 py-2 text-sm" onFocus={(event) => event.target.select()} />
-          <button className={button} onClick={copyInvite}>{copied ? "Copied" : "Copy link"}</button>
-          <p className="w-full text-xs text-foreground/60">Valid for 7 days. The first friend to join becomes the second participant. This link belongs to the chat and is the same on every device. Renewing it extends its validity.</p>
-        </div>}
-        </>}
-      </header>
-      <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5 py-4" aria-label="Chat messages" onScroll={recordPosition}>        {moreHistory && <div className="mb-4 text-center"><button className={button} onClick={loadOlder} disabled={historyLoading}>{historyLoading ? "Loading…" : "Load older messages"}</button></div>}
-        {!loaded && !connectionError && <p role="status" className="text-foreground/60">Loading messages…</p>}
-        {loaded && !messages.length && <p className="text-foreground/60">Say hello. Messages and uploads will stay in this conversation.</p>}
+  // Draft edits should not reformat every timestamp or reconcile the history.
+  const history = useMemo(() => (
         <ol className="space-y-4">
           {messages.map((message) => <li key={message.id} data-message-id={message.id} className={`flex ${message.senderId === user.id ? "justify-end" : "justify-start"}`}>
             <article className={`max-w-[90%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${message.senderId === user.id ? "bg-teal-700 text-white" : "bg-foreground/5"}`}>
@@ -530,14 +547,47 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
               </div>}
               <footer className="mt-2 flex flex-wrap items-baseline gap-x-2 text-[11px] opacity-65">
                 <time dateTime={new Date(message.createdAt).toISOString()}>{new Date(message.createdAt).toLocaleString()}</time>
-                {message.senderIp && <span className="min-w-0 break-all" dir="ltr"
+                {showIp && message.senderIp && <span className="min-w-0 break-all" dir="ltr"
                   title={message.senderIp.includes(" - ") ? "Cloudflare pseudo IPv4 - IPv6" : "Public IP address"}>
                   ({message.senderIp})
                 </span>}
+                {message.send_ms != null && <span title="First edit to Send, slowest input event to UI update, and send request round trip">
+                  Compose {((message.compose_ms ?? 0)/1000).toFixed(1)}s · Input peak {message.input_ms}ms · Send RTT {message.send_ms}ms
+                </span>}
+                {message.receipt_ms != null && <span title="Server save to peer browser acknowledgement, including return trip">Peer ACK {message.receipt_ms}ms</span>}
               </footer>
             </article>
           </li>)}
         </ol>
+  ), [messages, user.id, chat?.handle, requestTranslation, showIp]);
+
+  return (
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Conversation">
+      <header className="border-b border-foreground/10 px-5 py-4">
+        <h1 className="text-xl font-semibold">{chat?.title || "Conversation"}</h1>
+        {chat?.owned && <label className="text-xs"><input type="checkbox" checked={showIp}
+          onChange={async event => {
+            const enabled = event.target.checked;
+            try {
+              await updateMessage(chatId, { showIp: enabled });
+              setShowIp(enabled);
+              refreshConnections();
+            } catch { setError("Could not change IP visibility."); }
+          }} /> Show IP addresses for everyone</label>}
+        {chat?.handle ? <LinkControls id={chatId} handle={chat.handle} /> : <>
+        <p className="mt-1 text-xs text-foreground/60">{chat?.joined ? "Private conversation · live updates" : "Invite a friend to join this chat"}</p>
+        {!chat?.joined && chat?.owned !== false && <button className={`${button} mt-3`} onClick={invite} disabled={inviting}>{inviting ? "Creating link…" : "Get invitation link"}</button>}
+        {invitation && !chat?.joined && <div className="mt-3 flex flex-wrap items-center gap-2">
+          <input aria-label="Invitation link" readOnly value={invitation} className="min-w-0 flex-1 rounded-lg border border-foreground/20 bg-background px-3 py-2 text-sm" onFocus={(event) => event.target.select()} />
+          <button className={button} onClick={copyInvite}>{copied ? "Copied" : "Copy link"}</button>
+          <p className="w-full text-xs text-foreground/60">Valid for 7 days. The first friend to join becomes the second participant. This link belongs to the chat and is the same on every device. Renewing it extends its validity.</p>
+        </div>}
+        </>}
+      </header>
+      <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5 py-4" aria-label="Chat messages" onScroll={recordPosition}>        {moreHistory && <div className="mb-4 text-center"><button className={button} onClick={loadOlder} disabled={historyLoading}>{historyLoading ? "Loading…" : "Load older messages"}</button></div>}
+        {!loaded && !connectionError && <p role="status" className="text-foreground/60">Loading messages…</p>}
+        {loaded && !messages.length && <p className="text-foreground/60">Say hello. Messages and uploads will stay in this conversation.</p>}
+        {history}
       </div>
       {(error || connectionError) && <p className="px-5 py-2 text-sm text-red-600" role="alert">{error || connectionError} {connectionError && <Link href="/" className="underline">Return home</Link>}</p>}
       <form onSubmit={send} className="border-t border-foreground/10 p-4">
@@ -549,7 +599,7 @@ function Conversation({ chatId, chat, user, preferredLanguage }: { chatId: strin
             draft.current = alternate; setText(alternate); setAlternate(null); setError(""); setDelivery("");
           }}>Use synced draft</button></p>}
         <label htmlFor={messageId} className="sr-only">Message</label>
-        <textarea id={messageId} value={text} maxLength={10000} rows={2} disabled={sending || !loaded} lang={inputLanguage} placeholder={inputLanguage === "es" ? "Escribe un mensaje…" : "Write a message…"} aria-describedby="message-keyboard-hint" className="w-full resize-none rounded-xl border border-foreground/20 bg-background p-3" onChange={(event) => editDraft(event.target.value)} onKeyDown={(event) => {
+        <textarea id={messageId} value={text} maxLength={10000} rows={2} disabled={sending || !loaded} lang={inputLanguage} placeholder={inputLanguage === "es" ? "Escribe un mensaje…" : "Write a message…"} aria-describedby="message-keyboard-hint" className="w-full resize-none rounded-xl border border-foreground/20 bg-background p-3" onChange={(event) => editDraft(event.target.value, event.timeStamp)} onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault();
             if (canSend && !event.repeat) event.currentTarget.form?.requestSubmit();
@@ -593,18 +643,35 @@ function ConversationOptions({ chat, onSaved, onError }: { chat: ChatSummary; on
     } catch (error) { onError(error instanceof Error ? error.message : "Unable to save writing language."); }
     finally { setSaving(false); }
   }
+  async function changeState(state: "enabled" | "disabled" | "deleted") {
+    if (state === "deleted" && !window.confirm("Delete this conversation for everyone? It will disappear from all chat lists and cannot be reopened. Data will be retained.")) return;
+    setSaving(true);
+    try {
+      if (!chat.disabled) await flushDrafts();
+      await api(`/api/chats/${chat.id}/state`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ state }) });
+      details.current?.removeAttribute("open");
+      onSaved();
+      if (state !== "enabled" && window.location.pathname === `/chat/${chat.id}`) window.location.replace("/");
+    } catch (error) { onError(error instanceof Error ? error.message : "Unable to update conversation."); }
+    finally { setSaving(false); }
+  }
   return <details ref={details} className="px-3" onKeyDown={event => {
     if (event.key === "Escape") { event.preventDefault(); details.current?.removeAttribute("open"); details.current?.querySelector("summary")?.focus(); }
   }}>
     <summary aria-label={`Options for ${chat.title}`} className="absolute right-1 top-1 flex h-11 w-11 cursor-pointer list-none items-center justify-center rounded-lg text-xl hover:bg-foreground/10 [&::-webkit-details-marker]:hidden">⋮</summary>
     <div className="mb-3 rounded-lg border border-foreground/20 bg-background p-3 text-foreground shadow-lg">
       <label className="block text-xs">Writing language
-        <select aria-label={`Writing language for ${chat.title}`} disabled={saving} value={chat.inputLanguage || "en"} onChange={event => { void change(event.target.value as Language); }} className="mt-1 w-full rounded border border-foreground/20 bg-background p-2 text-sm">
+        <select aria-label={`Writing language for ${chat.title}`} disabled={saving || chat.disabled} value={chat.inputLanguage || "en"} onChange={event => { void change(event.target.value as Language); }} className="mt-1 w-full rounded border border-foreground/20 bg-background p-2 text-sm">
           <option value="en">English</option><option value="es">Español</option>
         </select>
       </label>
       <button type="button" disabled className="mt-3 block text-left text-xs opacity-50">Download conversation · Coming soon</button>
-      <button type="button" disabled className="mt-3 block text-left text-xs opacity-50">Delete conversation · Coming soon</button>
+      {chat.owned && <>
+        <button type="button" disabled={saving} className="mt-3 block text-left text-sm" onClick={() => void changeState(chat.disabled ? "enabled" : "disabled")}>
+          {chat.disabled ? "Enable conversation" : "Disable conversation"}
+        </button>
+        <button type="button" disabled={saving} className="mt-3 block text-left text-sm text-red-600" onClick={() => void changeState("deleted")}>Delete conversation</button>
+      </>}
     </div>
   </details>;
 }

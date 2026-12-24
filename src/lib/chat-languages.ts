@@ -48,7 +48,7 @@ export class ChatLanguages {
     target ||= await this.preferred(userId);
     if (!messages.length) return messages;
     const rows = await this.sessions.all<{ message_id: number; translated_text: string | null; status: "pending" | "ready" | "failed" }>(
-      `SELECT message_id,translated_text,status FROM message_translations WHERE target_language=? AND message_id IN(${messages.map(() => "?").join(",")})`, [target, ...messages.map(m => m.id)]);
+      `SELECT message_id,translated_text,status FROM message_translations WHERE target_language=? AND message_id IN (SELECT value FROM json_each(?))`, [target, JSON.stringify(messages.map(m => m.id))]);
     const translations = new Map(rows.map(row => [row.message_id, row]));
     return messages.map(message => {
       if (!message.text || message.senderId === userId || (message.sourceLanguage || "en") === target) return { ...message, translation: undefined };
@@ -59,6 +59,7 @@ export class ChatLanguages {
   async summaries(chats: ChatSummary[], userId: string): Promise<ChatSummary[]> {
     const target = await this.preferred(userId);
     return Promise.all(chats.map(async chat => {
+      if (chat.disabled) return { ...chat, lastMessage: "Conversation disabled" };
       const view = await this.sessions.chatView(chat.id, userId);
       const row = await this.sessions.first<{ id: number; sender_id: string; text: string; source_language: Language; created_at: number }>("SELECT id,sender_id,text,source_language,created_at FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 1", [chat.id]);
       const message: ChatMessage | undefined = row ? { id: row.id, chatId: chat.id, senderId: row.sender_id, senderName: "", text: row.text, sourceLanguage: row.source_language, createdAt: row.created_at, attachment: null } : undefined;

@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS hidden_ips(chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS message_metrics(
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  compose_ms INTEGER, input_ms INTEGER, send_ms INTEGER, receipt_ms INTEGER
+);
